@@ -1,6 +1,8 @@
 import { useEffect, useRef, useState } from 'react';
 import { useGameEngine } from './hooks/useGameEngine';
 import { useViewportMode } from './hooks/useViewportMode';
+import { CornerTap, FakeScreen } from './stealth/FakeScreen';
+import { useStealth } from './stealth/useStealth';
 import { ControlsHelp } from './ui/ControlsHelp';
 import { GameOverModal } from './ui/GameOverModal';
 import { Header } from './ui/Header';
@@ -15,6 +17,7 @@ import { TouchControls } from './ui/TouchControls';
 export default function App() {
   const { engine, state } = useGameEngine();
   const { compact, touch, landscape } = useViewportMode();
+  const stealth = useStealth(engine);
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const stageRef = useRef<HTMLDivElement>(null);
   const [spinOpen, setSpinOpen] = useState(false);
@@ -103,13 +106,19 @@ export default function App() {
       shots={state.shots}
       muted={state.muted}
       compact={compact}
+      stealth={stealth.enabled}
       onMenu={() => engine.openMenu()}
       onToggleMute={() => engine.toggleMuted()}
     />
   );
 
   return (
-    <div className="table-stage flex h-full flex-col pt-[env(safe-area-inset-top)] text-slate-100">
+    <>
+    <div
+      className={`table-stage flex h-full flex-col pt-[env(safe-area-inset-top)] text-slate-100 ${
+        stealth.enabled ? 'stealth-ui' : ''
+      }`}
+    >
       {header}
 
       {side ? (
@@ -196,8 +205,17 @@ export default function App() {
       )}
 
       {state.phase === 'menu' && (
-        <MenuOverlay initial={state.config} onStart={(c) => engine.startGame(c)} />
+        <MenuOverlay
+          initial={state.config}
+          onStart={(c) => engine.startGame(c)}
+          resumeShots={state.resumeShots}
+          onResume={() => engine.resumeGame()}
+          stealth={stealth}
+        />
       )}
     </div>
+    {stealth.enabled && touch && <CornerTap onTrigger={stealth.toggleHidden} />}
+    {stealth.hidden && <FakeScreen kind={stealth.fake} />}
+    </>
   );
 }

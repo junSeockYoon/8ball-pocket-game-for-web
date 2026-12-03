@@ -1,10 +1,19 @@
 import { Ball } from './Ball';
 import { BallSpriteRenderer } from './BallSprite';
-import { BALL_R, FRAME_MARGIN, VIEW_H, VIEW_W } from './constants';
+import { ballColor, BALL_R, FRAME_MARGIN, VIEW_H, VIEW_W } from './constants';
 import { GuideResult } from './Guide';
 import { clamp, easeInQuad } from './math';
 import { Table } from './Table';
-import { FRAME_RADIUS, roundRect, TableLayer } from './TableLayer';
+import { FRAME_RADIUS, roundRect, SkinId, TableLayer } from './TableLayer';
+
+export type { SkinId };
+
+/** 배경색에 따라 읽기 쉬운 글자색 */
+function textColorFor(hex: string): string {
+  const n = parseInt(hex.slice(1), 16);
+  const lum = (0.299 * ((n >> 16) & 255) + 0.587 * ((n >> 8) & 255) + 0.114 * (n & 255)) / 255;
+  return lum > 0.62 ? '#14181d' : '#ffffff';
+}
 
 export interface CueState {
   /** 큐볼 중심 */
@@ -56,6 +65,7 @@ export class Renderer {
    * 브레이크(랙) 쪽이 위, 헤드 쪽이 아래. 화면에 꽉 차서 공이 훨씬 커진다.
    */
   private rotated = false;
+  private skin: SkinId = 'classic';
 
   constructor(
     private readonly canvas: HTMLCanvasElement,
@@ -76,6 +86,12 @@ export class Renderer {
     const fit = this.rotated ? 0.985 : 0.965;
     this.fitScale = Math.min((cssW * fit) / this.footW(), (cssH * fit) / this.footH());
     this.applyCamera();
+    this.rebuildLayer();
+  }
+
+  setSkin(skin: SkinId): void {
+    if (this.skin === skin) return;
+    this.skin = skin;
     this.rebuildLayer();
   }
 
@@ -144,7 +160,7 @@ export class Renderer {
   private rebuildLayer(): void {
     if (this.pxScale <= 0) return;
     this.builtScale = this.pxScale;
-    this.layer.build(this.table, this.pxScale);
+    this.layer.build(this.table, this.pxScale, this.skin);
     this.sprites.configure(BALL_R * this.pxScale);
     this.buildShadowSprite();
   }
@@ -200,15 +216,17 @@ export class Renderer {
     };
 
     // 테이블 드롭 섀도 + 정적 레이어
-    ctx.save();
-    ctx.shadowColor = 'rgba(0,0,0,0.6)';
-    ctx.shadowBlur = 36 * dpr;
-    ctx.shadowOffsetY = 14 * dpr;
-    ctx.fillStyle = '#000';
-    setView();
-    roundRect(ctx, 0, 0, VIEW_W, VIEW_H, FRAME_RADIUS);
-    ctx.fill();
-    ctx.restore();
+    if (this.skin === 'classic') {
+      ctx.save();
+      ctx.shadowColor = 'rgba(0,0,0,0.6)';
+      ctx.shadowBlur = 36 * dpr;
+      ctx.shadowOffsetY = 14 * dpr;
+      ctx.fillStyle = '#000';
+      setView();
+      roundRect(ctx, 0, 0, VIEW_W, VIEW_H, FRAME_RADIUS);
+      ctx.fill();
+      ctx.restore();
+    }
     setView();
     ctx.drawImage(this.layer.canvas, 0, 0, VIEW_W, VIEW_H);
 
@@ -245,7 +263,7 @@ export class Renderer {
   private drawBallShadows(s: RenderState): void {
     const ctx = this.ctx;
     const sh = this.shadowSprite;
-    if (!sh) return;
+    if (!sh || this.skin === 'chart') return;
     const size = sh.width / this.pxScale;
     // 그림자는 화면 기준 우하단으로 떨어진다 (회전 모드에서는 월드 오프셋을 돌려준다)
     const ox = this.rotated ? -3.4 : 2.2;
@@ -291,6 +309,10 @@ export class Renderer {
       const x = b.x + (p.x - b.x) * k;
       const y = b.y + (p.y - b.y) * k;
       const sc = 1 - 0.42 * t;
+      if (this.skin === 'chart') {
+        this.drawChartBall(b, x, y, sc, 1 - t * t * 0.95);
+        continue;
+      }
       const sprite = this.sprites.get(b, this.rotated);
       const w = (sprite.width / px) * sc;
       ctx.globalAlpha = 1 - t * t * 0.95;
@@ -305,10 +327,65 @@ export class Renderer {
     ctx.globalAlpha = 1;
 
     for (const b of active) {
+      if (this.skin === 'chart') {
+        this.drawChartBall(b, b.x, b.y, 1, 1);
+        continue;
+      }
       const sprite = this.sprites.get(b, this.rotated);
       const w = sprite.width / px;
       this.drawSprite(sprite, b.x, b.y, w);
     }
+  }
+
+  /** 회사 모드: 번호가 적힌 평평한 점 (솔리드=채움, 스트라이프=테두리만) */
+  private drawChartBall(b: Ball, x: number, y: number, scale: number, alpha: number): void {
+    const ctx = this.ctx;
+    const r = BALL_R * scale;
+    const color = ballColor(b.id);
+    ctx.save();
+    ctx.globalAlpha = alpha;
+    ctx.translate(x, y);
+    if (this.rotated) ctx.rotate(Math.PI / 2);
+
+    ctx.beginPath();
+    ctx.arc(0, 0, r - 1, 0, Math.PI * 2);
+    let label = '#ffffff';
+    if (b.isCue) {
+      ctx.fillStyle = '#e6e9ee';
+      ctx.fill();
+      ctx.lineWidth = 2;
+      ctx.strokeStyle = '#9aa4b2';
+      ctx.stroke();
+    } else if (b.isStripe) {
+      ctx.fillStyle = '#1b2027';
+      ctx.fill();
+      ctx.lineWidth = 3.2;
+      ctx.strokeStyle = color;
+      ctx.stroke();
+      label = '#e6e9ee';
+    } else if (b.isEight) {
+      ctx.fillStyle = '#0e1114';
+      ctx.fill();
+      ctx.lineWidth = 2;
+      ctx.strokeStyle = '#8b949e';
+      ctx.stroke();
+    } else {
+      ctx.fillStyle = color;
+      ctx.fill();
+      ctx.lineWidth = 1.5;
+      ctx.strokeStyle = 'rgba(255,255,255,0.3)';
+      ctx.stroke();
+      label = textColorFor(color);
+    }
+
+    if (!b.isCue) {
+      ctx.fillStyle = label;
+      ctx.font = `700 ${Math.max(6, Math.round(r * 0.92))}px "Segoe UI", system-ui, sans-serif`;
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.fillText(String(b.id), 0, 0.5);
+    }
+    ctx.restore();
   }
 
   /** 스프라이트는 항상 화면 기준 정방향으로 그린다 (회전 모드에서는 반대로 돌려 상쇄) */
@@ -424,6 +501,25 @@ export class Renderer {
     ctx.globalAlpha = cue.alpha;
     ctx.translate(cue.x, cue.y);
     ctx.rotate(cue.angle + Math.PI);
+
+    if (this.skin === 'chart') {
+      // 회귀선처럼 보이는 얇은 선
+      ctx.lineCap = 'round';
+      ctx.lineWidth = 3;
+      ctx.strokeStyle = '#8b949e';
+      ctx.beginPath();
+      ctx.moveTo(g + 6, 0);
+      ctx.lineTo(g + L * 0.7, 0);
+      ctx.stroke();
+      ctx.lineWidth = 3;
+      ctx.strokeStyle = '#58a6ff';
+      ctx.beginPath();
+      ctx.moveTo(g, 0);
+      ctx.lineTo(g + 6, 0);
+      ctx.stroke();
+      ctx.restore();
+      return;
+    }
 
     const wTip = 5.2;
     const wJoint = 8.6;

@@ -10,6 +10,15 @@
     <meta name="apple-mobile-web-app-capable" content="yes" />
     <meta name="theme-color" content="#0b1220" />
     <title>8-Ball Pool</title>
+    <script>
+      // 회사 모드: 앱이 뜨기 전부터 탭 제목을 업무용으로 위장한다 (useStealth.ts 와 같은 문구)
+      try {
+        var s = JSON.parse(localStorage.getItem('pool8.stealth') || '{}');
+        if (s.enabled || /[?&]work\b/.test(location.search) || location.hash === '#work') {
+          document.title = s.pref === 'terminal' ? 'bash — ~/work/web-app' : '2026 Q3 매출 현황 - Google Sheets';
+        }
+      } catch (e) {}
+    </script>
   </head>
   <body>
     <div id="root"></div>

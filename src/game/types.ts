@@ -46,6 +46,8 @@ export interface GameSnapshot {
   zoomed: boolean;
   /** 큐볼 타점 (side: 좌/우, top: 위/아래, 단위 원 안) */
   spin: { side: number; top: number };
+  /** 이어할 수 있는 저장본이 있으면 그 샷 수 (없으면 null) */
+  resumeShots: number | null;
 }
 
 /** 한 번의 샷에서 발생한 사건 기록 — 룰 판정의 입력 */

@@ -14,6 +14,9 @@ import { Table } from './Table';
 /** 프레임 모서리 둥글기 */
 export const FRAME_RADIUS = 34;
 
+/** classic: 우드 테이블 / chart: 회사 모드용 무채색 산점도 */
+export type SkinId = 'classic' | 'chart';
+
 /**
  * 변하지 않는 테이블(우드 프레임, 펠트, 쿠션, 다이아몬드, 포켓)을 오프스크린 캔버스에 한 번만 그린다.
  * 월드 좌표계: (0,0) = 펠트 좌상단, 단위는 월드 유닛.
@@ -21,7 +24,7 @@ export const FRAME_RADIUS = 34;
 export class TableLayer {
   readonly canvas = document.createElement('canvas');
 
-  build(table: Table, pxScale: number): void {
+  build(table: Table, pxScale: number, skin: SkinId = 'classic'): void {
     const cv = this.canvas;
     cv.width = Math.max(1, Math.ceil(VIEW_W * pxScale));
     cv.height = Math.max(1, Math.ceil(VIEW_H * pxScale));
@@ -30,11 +33,115 @@ export class TableLayer {
     ctx.clearRect(0, 0, cv.width, cv.height);
     ctx.setTransform(pxScale, 0, 0, pxScale, FRAME_MARGIN * pxScale, FRAME_MARGIN * pxScale);
 
+    if (skin === 'chart') {
+      this.drawChart(ctx, table);
+      return;
+    }
+
     this.drawWood(ctx);
     this.drawFelt(ctx, table, pxScale);
     this.drawCushions(ctx, table, pxScale);
     this.drawDiamonds(ctx);
     this.drawPockets(ctx, table);
+  }
+
+  // --------------------------------------------------------------- chart
+  /** 회사 모드: 어두운 분석 대시보드의 산점도처럼 보이는 테이블 */
+  private drawChart(ctx: CanvasRenderingContext2D, table: Table): void {
+    const M = FRAME_MARGIN;
+    const W = TABLE_W;
+    const H = TABLE_H;
+    const g = CUSHION_THICK;
+
+    // 카드
+    ctx.save();
+    roundRect(ctx, -M, -M, W + 2 * M, H + 2 * M, 12);
+    ctx.fillStyle = '#1c2128';
+    ctx.fill();
+    ctx.lineWidth = 1.5;
+    ctx.strokeStyle = '#30363d';
+    ctx.stroke();
+    ctx.restore();
+
+    // 플롯 영역 + 격자
+    ctx.fillStyle = '#14181d';
+    ctx.fillRect(-g, -g, W + 2 * g, H + 2 * g);
+    ctx.lineWidth = 1;
+    ctx.strokeStyle = 'rgba(255,255,255,0.055)';
+    ctx.beginPath();
+    for (let x = 100; x < W; x += 100) {
+      ctx.moveTo(x, -g);
+      ctx.lineTo(x, H + g);
+    }
+    for (let y = 100; y < H; y += 100) {
+      ctx.moveTo(-g, y);
+      ctx.lineTo(W + g, y);
+    }
+    ctx.stroke();
+
+    // 헤드 스트링(기준선)과 스팟
+    ctx.save();
+    ctx.setLineDash([4, 6]);
+    ctx.strokeStyle = 'rgba(255,255,255,0.14)';
+    ctx.beginPath();
+    ctx.moveTo(HEAD_SPOT.x, 0);
+    ctx.lineTo(HEAD_SPOT.x, H);
+    ctx.stroke();
+    ctx.restore();
+    ctx.strokeStyle = 'rgba(255,255,255,0.22)';
+    for (const [sx, sy] of [
+      [HEAD_SPOT.x, HEAD_SPOT.y],
+      [W / 2, H / 2],
+      [FOOT_SPOT.x, FOOT_SPOT.y],
+    ]) {
+      ctx.beginPath();
+      ctx.moveTo(sx - 4, sy);
+      ctx.lineTo(sx + 4, sy);
+      ctx.moveTo(sx, sy - 4);
+      ctx.lineTo(sx, sy + 4);
+      ctx.stroke();
+    }
+
+    // 쿠션: 납작한 회색 막대
+    ctx.lineJoin = 'round';
+    for (const r of table.rails) {
+      ctx.beginPath();
+      ctx.moveTo(r.ax, r.ay);
+      ctx.lineTo(r.bx, r.by);
+      ctx.lineTo(r.jbx, r.jby);
+      ctx.lineTo(r.jax, r.jay);
+      ctx.closePath();
+      ctx.fillStyle = '#2b323b';
+      ctx.fill();
+      ctx.lineWidth = 1.2;
+      ctx.strokeStyle = '#3b434d';
+      ctx.stroke();
+    }
+
+    // 포켓: 속이 빈 원
+    for (const p of table.pockets) {
+      const rv = p.radius + (p.kind === 'corner' ? 7 : 5);
+      ctx.beginPath();
+      ctx.arc(p.x, p.y, rv, 0, Math.PI * 2);
+      ctx.fillStyle = '#0a0c0f';
+      ctx.fill();
+      ctx.lineWidth = 2;
+      ctx.strokeStyle = '#444c56';
+      ctx.stroke();
+    }
+
+    // 축 눈금과 제목
+    ctx.fillStyle = '#7d8590';
+    ctx.font = '12px "Segoe UI", system-ui, sans-serif';
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    for (let x = 0; x <= W; x += 100) ctx.fillText(String(x), x, H + g + 20);
+    ctx.textAlign = 'right';
+    for (let y = 0; y <= H; y += 100) ctx.fillText(String(y), -g - 12, y);
+    ctx.textAlign = 'left';
+    ctx.font = '600 13px "Segoe UI", system-ui, sans-serif';
+    ctx.fillStyle = '#9aa4b2';
+    ctx.fillText('Scatter · n = 16 · 3Q cohort', -M + 16, -M + 22);
   }
 
   // ---------------------------------------------------------------- wood

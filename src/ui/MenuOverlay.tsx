@@ -1,9 +1,15 @@
 import { useState } from 'react';
 import type { Difficulty, GameConfig, GameMode } from '../game';
+import { StealthPanel } from '../stealth/StealthPanel';
+import type { StealthController } from '../stealth/useStealth';
 
 interface Props {
   initial: GameConfig;
   onStart: (config: GameConfig) => void;
+  /** 이어할 수 있는 저장본의 샷 수 (없으면 null) */
+  resumeShots: number | null;
+  onResume: () => void;
+  stealth: StealthController;
 }
 
 const DIFFS: Array<{ id: Difficulty; label: string; desc: string }> = [
@@ -12,7 +18,8 @@ const DIFFS: Array<{ id: Difficulty; label: string; desc: string }> = [
   { id: 'hard', label: '어려움', desc: '거의 오차 없이 포지션 플레이까지' },
 ];
 
-export function MenuOverlay({ initial, onStart }: Props) {
+export function MenuOverlay({ initial, onStart, resumeShots, onResume, stealth }: Props) {
+  const canResume = resumeShots !== null && resumeShots > 0;
   const [mode, setMode] = useState<GameMode>(initial.mode);
   const [difficulty, setDifficulty] = useState<Difficulty>(initial.difficulty);
 
@@ -21,7 +28,15 @@ export function MenuOverlay({ initial, onStart }: Props) {
       <div className="my-auto w-[min(560px,100%)] rounded-3xl border border-white/10 bg-gradient-to-b from-[#121a2e] to-[#0a0f1e] p-5 shadow-[0_30px_80px_rgba(0,0,0,0.7)] sm:p-8">
         <div className="text-center">
           <h2 className="text-2xl font-black tracking-[0.16em] text-white sm:text-3xl sm:tracking-[0.2em]">
-            8-BALL <span className="text-sky-400">POOL</span>
+            {stealth.enabled ? (
+              <>
+                DATA <span className="text-sky-400">EXPLORER</span>
+              </>
+            ) : (
+              <>
+                8-BALL <span className="text-sky-400">POOL</span>
+              </>
+            )}
           </h2>
           <p className="mt-2 text-sm text-slate-400">모드를 고르고 게임을 시작하세요</p>
         </div>
@@ -65,9 +80,20 @@ export function MenuOverlay({ initial, onStart }: Props) {
           </div>
         )}
 
+        <StealthPanel stealth={stealth} />
+
+        {canResume && (
+          <button
+            onClick={onResume}
+            className="mt-6 w-full rounded-xl border border-emerald-400/60 bg-emerald-500/15 py-3 text-base font-black tracking-wider text-emerald-100 transition hover:bg-emerald-500/25 active:scale-[0.98]"
+          >
+            이어하기 <span className="text-xs font-semibold text-emerald-300/80">· {resumeShots}번째 샷까지</span>
+          </button>
+        )}
+
         <button
           onClick={() => onStart({ mode, difficulty })}
-          className="mt-8 w-full rounded-xl bg-sky-500 py-3 text-base font-black tracking-wider text-white shadow-[0_8px_24px_rgba(14,165,233,0.45)] transition hover:bg-sky-400 active:scale-[0.98]"
+          className={`${canResume ? 'mt-3' : 'mt-6'} w-full rounded-xl bg-sky-500 py-3 text-base font-black tracking-wider text-white shadow-[0_8px_24px_rgba(14,165,233,0.45)] transition hover:bg-sky-400 active:scale-[0.98]`}
         >
           게임 시작
         </button>

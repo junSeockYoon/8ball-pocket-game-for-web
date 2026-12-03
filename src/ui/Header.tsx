@@ -7,6 +7,8 @@ interface Props {
   shots: number;
   muted: boolean;
   compact: boolean;
+  /** 회사 모드: 제목/상태 문구를 업무용처럼 바꾼다 */
+  stealth?: boolean;
   onMenu: () => void;
   onToggleMute: () => void;
 }
@@ -21,6 +23,17 @@ const STATUS: Record<GamePhase, { text: string; tone: string }> = {
   gameover: { text: '게임 종료', tone: 'bg-slate-400' },
 };
 
+/** 회사 모드에서 쓰는 중립 상태 문구 */
+const STEALTH_STATUS: Record<GamePhase, string> = {
+  menu: '대기 중',
+  aiming: '입력 중',
+  pulling: '입력 중',
+  striking: '실행',
+  rolling: '계산 중…',
+  placing: '입력 중',
+  gameover: '완료',
+};
+
 /** 좁은 화면에서 쓰는 짧은 상태 문구 */
 const SHORT_STATUS: Record<string, string> = {
   '파워 조절 중': '파워 조절',
@@ -30,12 +43,28 @@ const SHORT_STATUS: Record<string, string> = {
 
 const DIFF_LABEL = { easy: '쉬움', normal: '보통', hard: '어려움' } as const;
 
-export function Header({ phase, botTurn, config, shots, muted, compact, onMenu, onToggleMute }: Props) {
+export function Header({
+  phase,
+  botTurn,
+  config,
+  shots,
+  muted,
+  compact,
+  stealth = false,
+  onMenu,
+  onToggleMute,
+}: Props) {
   const st =
     botTurn && (phase === 'aiming' || phase === 'placing')
       ? { text: 'BOT 생각 중…', tone: 'bg-fuchsia-400' }
       : STATUS[phase];
-  const statusText = compact ? (SHORT_STATUS[st.text] ?? st.text) : st.text;
+  const statusText = stealth
+    ? botTurn && (phase === 'aiming' || phase === 'placing')
+      ? '처리 중…'
+      : STEALTH_STATUS[phase]
+    : compact
+      ? (SHORT_STATUS[st.text] ?? st.text)
+      : st.text;
   const modeLabel =
     config.mode === 'bot' ? `VS BOT · ${DIFF_LABEL[config.difficulty]}` : '2인 대전';
 
@@ -47,9 +76,17 @@ export function Header({ phase, botTurn, config, shots, muted, compact, onMenu, 
     >
       <div className="flex min-w-0 items-baseline gap-2 whitespace-nowrap">
         <h1 className={`font-black tracking-[0.14em] text-white ${compact ? 'text-sm' : 'text-lg sm:text-xl'}`}>
-          8-BALL <span className="text-sky-400">POOL</span>
+          {stealth ? (
+            <>
+              DATA <span className="text-sky-400">EXPLORER</span>
+            </>
+          ) : (
+            <>
+              8-BALL <span className="text-sky-400">POOL</span>
+            </>
+          )}
         </h1>
-        {phase !== 'menu' && (
+        {phase !== 'menu' && !stealth && (
           <span className="hidden whitespace-nowrap rounded-full border border-white/10 bg-white/5 px-2 py-0.5 text-[10px] font-semibold tracking-widest text-slate-300 sm:inline">
             {modeLabel}
           </span>
@@ -64,7 +101,7 @@ export function Header({ phase, botTurn, config, shots, muted, compact, onMenu, 
         <span className={`h-2.5 w-2.5 rounded-full ${st.tone} shadow-[0_0_10px_currentColor]`} />
         <span className="font-semibold">{statusText}</span>
         <span className="mx-1 h-4 w-px bg-white/15" />
-        <span className="text-slate-400">샷</span>
+        <span className="text-slate-400">{stealth ? '건수' : '샷'}</span>
         <span className="font-bold tabular-nums">{shots}</span>
       </div>
 

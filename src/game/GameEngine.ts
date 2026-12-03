@@ -18,7 +18,7 @@ import { InputController } from './InputController';
 import { clamp, easeInQuad, easeOutCubic, lerp, TAU, Vec2 } from './math';
 import { PhysicsEngine } from './PhysicsEngine';
 import { createBalls } from './Rack';
-import { CueState, Renderer } from './Renderer';
+import { CueState, Renderer, SkinId } from './Renderer';
 import { initialRules, PlayerIndex, resolveShot, RulesState, ShotEval } from './Rules';
 import { applyShotSpin, clampSpin, NO_SPIN, powerToSpeed, type Spin } from './shot';
 import { ShotRecorder } from './ShotRecorder';
@@ -26,6 +26,35 @@ import { Table } from './Table';
 import type { GameConfig, GamePhase, GameSnapshot, Notice, ShotReport } from './types';
 
 const MUTE_KEY = 'pool8.muted';
+const SAVE_KEY = 'pool8.save.v1';
+
+/** 이어하기용 저장 데이터. 샷이 끝나 공이 멈춘 시점의 상태만 저장한다 */
+interface SaveData {
+  v: 1;
+  config: GameConfig;
+  rules: RulesState;
+  balls: Array<{ id: number; x: number; y: number; active: boolean; pocketIndex: number }>;
+  pocketed: number[];
+  shots: number;
+  aimAngle: number;
+}
+
+function readSave(): SaveData | null {
+  try {
+    const raw = localStorage.getItem(SAVE_KEY);
+    if (!raw) return null;
+    const d = JSON.parse(raw) as SaveData;
+    if (d.v !== 1 || !Array.isArray(d.balls) || d.balls.length !== 16 || !d.rules || !d.config) {
+      return null;
+    }
+    for (const b of d.balls) {
+      if (!Number.isFinite(b.x) || !Number.isFinite(b.y)) return null;
+    }
+    return d;
+  } catch {
+    return null;
+  }
+}
 const IDLE_GAP = BALL_R + 4;
 const CONTACT_GAP = BALL_R + 0.4;
 
@@ -71,6 +100,12 @@ export class GameEngine {
   private rules: RulesState = initialRules();
   private activeBefore: number[] = [];
 
+  /** 회사 모드: 화면이 가려진 동안 시뮬레이션과 소리를 멈춘다 */
+  private suspended = false;
+  private skin: SkinId = 'classic';
+  /** 이어하기 저장본의 샷 수 (없으면 null) */
+  private savedShots: number | null = null;
+
   // 상태머신
   private phase: GamePhase = 'menu';
   private aimAngle = 0;
@@ -115,6 +150,7 @@ export class GameEngine {
       /* ignore */
     }
     this.audio.setMuted(this.muted);
+    this.savedShots = readSave()?.shots ?? null;
 
     const rec = this.recorder.events;
     this.physics = new PhysicsEngine(this.table, this.balls, {
@@ -141,6 +177,7 @@ export class GameEngine {
   attach(canvas: HTMLCanvasElement): void {
     this.detach();
     this.renderer = new Renderer(canvas, this.table);
+    this.renderer.setSkin(this.skin);
     this.input = new InputController(
       canvas,
       {
@@ -198,6 +235,7 @@ export class GameEngine {
     this.cueAlpha = 0;
     this.guideAlpha = 0;
     this.updateAimFromMouse();
+    this.saveGame();
     this.showNotice(`브레이크 샷!\n${this.nameOf(0)} 차례`, 'info');
     this.commit();
     this.maybeStartBot();
@@ -205,6 +243,118 @@ export class GameEngine {
 
   restart(): void {
     this.startGame(this.config);
+  }
+
+  // ------------------------------------------------- 이어하기 / 회사 모드
+  /** 공이 멈춘 지금 상태를 저장한다 (탭을 닫아도 이어할 수 있다) */
+  private saveGame(): void {
+    if (this.phase !== 'aiming' && this.phase !== 'placing') return;
+    const data: SaveData = {
+      v: 1,
+      config: this.config,
+      rules: this.rules,
+      balls: this.balls.map((b) => ({
+        id: b.id,
+        x: b.x,
+        y: b.y,
+        active: b.active,
+        pocketIndex: b.pocketIndex,
+      })),
+      pocketed: this.pocketed,
+      shots: this.shots,
+      aimAngle: this.aimAngle,
+    };
+    try {
+      localStorage.setItem(SAVE_KEY, JSON.stringify(data));
+      this.savedShots = this.shots;
+    } catch {
+      /* 저장 공간이 없거나 막힌 환경 */
+    }
+  }
+
+  private clearSave(): void {
+    try {
+      localStorage.removeItem(SAVE_KEY);
+    } catch {
+      /* ignore */
+    }
+    this.savedShots = null;
+  }
+
+  /** 저장된 게임을 이어서 시작한다 */
+  resumeGame(): void {
+    const data = readSave();
+    if (!data) return;
+    this.audio.unlock();
+    this.config = data.config;
+    this.botRun = null;
+    this.botSeq++;
+
+    const fresh = createBalls();
+    for (const b of fresh) {
+      const s = data.balls.find((x) => x.id === b.id);
+      if (!s) continue;
+      b.x = s.x;
+      b.y = s.y;
+      if (!s.active) {
+        b.state = 'pocketed';
+        b.pocketIndex = s.pocketIndex;
+        b.pocketedAt = -10;
+        b.halt();
+      }
+    }
+    this.balls = fresh;
+    this.physics.setBalls(fresh);
+
+    this.rules = data.rules;
+    this.pocketed = data.pocketed;
+    this.shots = data.shots;
+    this.lastShot = null;
+    this.endReason = null;
+    this.recorder.reset();
+    this.accumulator = 0;
+    this.cueAlpha = 0;
+    this.guideAlpha = 0;
+    this.power = 0;
+    this.spin = NO_SPIN;
+    this.aimAngle = data.aimAngle;
+
+    const cue = this.cueBall;
+    if (!cue.active) {
+      const spot = this.findFreeSpot(HEAD_SPOT.x, HEAD_SPOT.y, cue);
+      cue.x = spot.x;
+      cue.y = spot.y;
+      cue.halt();
+      cue.state = 'active';
+      cue.pocketIndex = -1;
+    }
+    this.phase = this.rules.ballInHand ? 'placing' : 'aiming';
+    this.placeValid = this.spotFree(cue.x, cue.y);
+    this.showNotice(`이어서 시작합니다\n${this.nameOf(this.rules.currentPlayer)} 차례`, 'info');
+    this.commit();
+    this.maybeStartBot();
+  }
+
+  /**
+   * 화면이 가려지는 동안(보스 키 등) 게임을 멈추고 소리를 끈다.
+   * 다시 보이면 멈췄던 자리에서 이어진다.
+   */
+  setSuspended(suspended: boolean): void {
+    if (this.suspended === suspended) return;
+    this.suspended = suspended;
+    if (suspended) {
+      if (this.phase === 'pulling' && !this.isBotTurn()) this.cancelShot();
+      this.audio.setMuted(true);
+    } else {
+      this.audio.setMuted(this.muted);
+      this.lastTs = 0;
+    }
+  }
+
+  /** 테이블 그래픽 스킨 (회사 모드는 무채색 차트) */
+  setSkin(skin: SkinId): void {
+    this.skin = skin;
+    this.renderer?.setSkin(skin);
   }
 
   openMenu(): void {
@@ -343,6 +493,7 @@ export class GameEngine {
       placeValid: this.placeValid,
       zoomed: this.zoomed,
       spin: this.spin,
+      resumeShots: this.savedShots,
     };
   }
 
@@ -496,6 +647,10 @@ export class GameEngine {
   // ------------------------------------------------------------------ loop
   private frame = (ts: number): void => {
     this.raf = requestAnimationFrame(this.frame);
+    if (this.suspended) {
+      this.lastTs = 0;
+      return;
+    }
     const dt = this.lastTs === 0 ? 1 / 60 : Math.min((ts - this.lastTs) / 1000, 0.05);
     this.lastTs = ts;
     this.update(dt);
@@ -570,6 +725,7 @@ export class GameEngine {
     const cue = this.cueBall;
     if (ev.winner !== null) {
       this.phase = 'gameover';
+      this.clearSave();
       this.showNotice(`${this.nameOf(ev.winner)} 승리!`, 'win');
       this.commit();
       return;
@@ -594,6 +750,7 @@ export class GameEngine {
 
     this.showNotice(this.describeShot(shooter, ev), ev.foul ? 'foul' : ev.keepTurn ? 'good' : 'info');
     this.updateAimFromMouse();
+    this.saveGame();
     this.commit();
     this.maybeStartBot();
   }

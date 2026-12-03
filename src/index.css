@@ -38,6 +38,11 @@ canvas {
     #0a0f1c;
 }
 
+/* 회사 모드: UI 색을 눌러 눈에 덜 띄게 */
+.stealth-ui {
+  filter: saturate(0.3) brightness(0.92);
+}
+
 @keyframes toast-pop {
   0% { opacity: 0; transform: translateY(-14px) scale(0.92); }
   12% { opacity: 1; transform: translateY(0) scale(1.03); }
