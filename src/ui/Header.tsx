@@ -7,6 +7,8 @@ interface Props {
   shots: number;
   muted: boolean;
   compact: boolean;
+  /** 온라인 대결에서 상대 차례인가 */
+  remoteTurn?: boolean;
   /** 회사 모드: 제목/상태 문구를 업무용처럼 바꾼다 */
   stealth?: boolean;
   onMenu: () => void;
@@ -50,23 +52,30 @@ export function Header({
   shots,
   muted,
   compact,
+  remoteTurn = false,
   stealth = false,
   onMenu,
   onToggleMute,
 }: Props) {
-  const st =
-    botTurn && (phase === 'aiming' || phase === 'placing')
-      ? { text: 'BOT 생각 중…', tone: 'bg-fuchsia-400' }
-      : STATUS[phase];
+  const waiting = (botTurn || remoteTurn) && (phase === 'aiming' || phase === 'placing');
+  const st = waiting
+    ? remoteTurn
+      ? { text: '상대 차례', tone: 'bg-violet-400' }
+      : { text: 'BOT 생각 중…', tone: 'bg-fuchsia-400' }
+    : STATUS[phase];
   const statusText = stealth
-    ? botTurn && (phase === 'aiming' || phase === 'placing')
+    ? waiting
       ? '처리 중…'
       : STEALTH_STATUS[phase]
     : compact
       ? (SHORT_STATUS[st.text] ?? st.text)
       : st.text;
   const modeLabel =
-    config.mode === 'bot' ? `VS BOT · ${DIFF_LABEL[config.difficulty]}` : '2인 대전';
+    config.mode === 'online'
+      ? '온라인 대결'
+      : config.mode === 'bot'
+        ? `VS BOT · ${DIFF_LABEL[config.difficulty]}`
+        : '2인 대전';
 
   return (
     <header

@@ -11,9 +11,13 @@ function Key({ children }: { children: React.ReactNode }) {
 interface Props {
   phase: GamePhase;
   botTurn: boolean;
+  remoteTurn?: boolean;
 }
 
-export function ControlsHelp({ phase, botTurn }: Props) {
+export function ControlsHelp({ phase, botTurn, remoteTurn = false }: Props) {
+  if (remoteTurn && phase !== 'rolling' && phase !== 'gameover') {
+    return <div className="text-xs text-violet-300/90">상대가 샷을 준비하고 있습니다…</div>;
+  }
   if (botTurn && phase !== 'rolling' && phase !== 'gameover') {
     return <div className="text-xs text-fuchsia-300/90">BOT이 샷을 준비하고 있습니다…</div>;
   }

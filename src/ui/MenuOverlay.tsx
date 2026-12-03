@@ -1,6 +1,8 @@
 import { useState } from 'react';
 import type { Difficulty, GameConfig, GameMode } from '../game';
+import type { OnlineSession } from '../net/OnlineSession';
 import { StealthPanel } from '../stealth/StealthPanel';
+import { OnlinePanel } from './OnlinePanel';
 import type { StealthController } from '../stealth/useStealth';
 
 interface Props {
@@ -10,6 +12,7 @@ interface Props {
   resumeShots: number | null;
   onResume: () => void;
   stealth: StealthController;
+  session: OnlineSession;
 }
 
 const DIFFS: Array<{ id: Difficulty; label: string; desc: string }> = [
@@ -18,9 +21,9 @@ const DIFFS: Array<{ id: Difficulty; label: string; desc: string }> = [
   { id: 'hard', label: '어려움', desc: '거의 오차 없이 포지션 플레이까지' },
 ];
 
-export function MenuOverlay({ initial, onStart, resumeShots, onResume, stealth }: Props) {
+export function MenuOverlay({ initial, onStart, resumeShots, onResume, stealth, session }: Props) {
   const canResume = resumeShots !== null && resumeShots > 0;
-  const [mode, setMode] = useState<GameMode>(initial.mode);
+  const [mode, setMode] = useState<GameMode>(initial.mode === 'online' ? 'bot' : initial.mode);
   const [difficulty, setDifficulty] = useState<Difficulty>(initial.difficulty);
 
   return (
@@ -79,6 +82,8 @@ export function MenuOverlay({ initial, onStart, resumeShots, onResume, stealth }
             </div>
           </div>
         )}
+
+        <OnlinePanel session={session} />
 
         <StealthPanel stealth={stealth} />
 

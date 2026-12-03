@@ -4,9 +4,12 @@ import { useViewportMode } from './hooks/useViewportMode';
 import { CornerTap, FakeScreen } from './stealth/FakeScreen';
 import { useStealth } from './stealth/useStealth';
 import { ControlsHelp } from './ui/ControlsHelp';
-import { GameOverModal } from './ui/GameOverModal';
+import { OnlineSession } from './net/OnlineSession';
+import { PROTOCOL_VERSION } from './net/protocol';
+import { GameOverModal, type RematchState } from './ui/GameOverModal';
 import { Header } from './ui/Header';
 import { MenuOverlay } from './ui/MenuOverlay';
+import { NetLostModal } from './ui/NetLostModal';
 import { NoticeToast } from './ui/NoticeToast';
 import { PocketedTray } from './ui/PocketedTray';
 import { PowerGauge } from './ui/PowerGauge';
@@ -14,10 +17,38 @@ import { ScoreBoard } from './ui/ScoreBoard';
 import { SpinBadge, SpinSelector } from './ui/SpinSelector';
 import { TouchControls } from './ui/TouchControls';
 
+/** 초대 링크로 들어왔을 때의 방 코드 (처음 한 번만 읽는다) */
+const INITIAL_ROOM = new URLSearchParams(window.location.search).get('room');
+
 export default function App() {
   const { engine, state } = useGameEngine();
   const { compact, touch, landscape } = useViewportMode();
   const stealth = useStealth(engine);
+  const [session] = useState(() => new OnlineSession());
+
+  // 온라인 연결 ↔ 엔진 연결
+  useEffect(() => {
+    engine.setNetSender((m) => session.send(m));
+    session.onOpen = (role) => {
+      if (role !== 'host') return;
+      // 호스트가 랙을 만들어 참가자에게 보내며 시작한다
+      const balls = engine.startOnline(0, null);
+      session.send({ t: 'start', v: PROTOCOL_VERSION, balls });
+    };
+    session.onMessage = (m) => engine.handleNet(m);
+    session.onClose = () => engine.onlineDisconnected();
+    // 초대 링크(?room=CODE)로 들어왔다면 바로 접속한다
+    if (INITIAL_ROOM) {
+      void session.join(INITIAL_ROOM);
+      const url = new URL(window.location.href);
+      url.searchParams.delete('room');
+      window.history.replaceState(null, '', url.toString());
+    }
+    return () => {
+      engine.setNetSender(null);
+      session.leave();
+    };
+  }, [engine, session]);
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const stageRef = useRef<HTMLDivElement>(null);
   const [spinOpen, setSpinOpen] = useState(false);
@@ -48,17 +79,40 @@ export default function App() {
     engine.setTouchControls(touch);
   }, [engine, touch]);
 
-  const gaugeActive = state.phase === 'pulling' || (state.botTurn && state.power > 0);
+  /** 봇 또는 상대(온라인) 차례라서 내가 조작할 수 없다 */
+  const locked = state.botTurn || state.remoteTurn;
+  const gaugeActive = state.phase === 'pulling' || (locked && state.power > 0);
   const winner = state.rules.winner;
+  const online = state.config.mode === 'online';
 
   const spinEditable =
-    !state.botTurn && (state.phase === 'aiming' || state.phase === 'pulling' || state.phase === 'placing');
+    !locked && (state.phase === 'aiming' || state.phase === 'pulling' || state.phase === 'placing');
   const onSpin = (s: number, t: number) => engine.setSpin(s, t);
+
+  /** 메뉴로 나간다. 진행 중인 온라인 대결이면 확인을 받고 연결도 끊는다 */
+  const leaveToMenu = () => {
+    if (online && state.phase !== 'menu') {
+      const inGame = state.netStatus === 'connected' && state.phase !== 'gameover';
+      if (inGame && !window.confirm('온라인 대결에서 나갈까요? 상대에게 연결 끊김으로 표시됩니다.')) return;
+      session.leave();
+    }
+    engine.openMenu();
+  };
+
+  const rematch: RematchState | undefined = online
+    ? state.netStatus === 'lost'
+      ? 'lost'
+      : state.rematchMine
+        ? 'waiting'
+        : state.rematchTheirs
+          ? 'incoming'
+          : 'none'
+    : undefined;
 
   const touchProps = {
     phase: state.phase,
     power: state.power,
-    botTurn: state.botTurn,
+    botTurn: locked,
     canPlace: state.placeValid,
     onBegin: () => engine.beginTouchPower(),
     onPower: (p: number) => engine.setTouchPower(p),
@@ -92,8 +146,12 @@ export default function App() {
           winnerName={state.playerNames[winner]}
           reason={state.endReason}
           onRestart={() => engine.restart()}
-          onMenu={() => engine.openMenu()}
+          onMenu={leaveToMenu}
+          rematch={rematch}
         />
+      )}
+      {online && state.netStatus === 'lost' && state.phase !== 'menu' && state.phase !== 'gameover' && (
+        <NetLostModal onMenu={leaveToMenu} />
       )}
     </div>
   );
@@ -106,8 +164,9 @@ export default function App() {
       shots={state.shots}
       muted={state.muted}
       compact={compact}
+      remoteTurn={state.remoteTurn}
       stealth={stealth.enabled}
-      onMenu={() => engine.openMenu()}
+      onMenu={leaveToMenu}
       onToggleMute={() => engine.toggleMuted()}
     />
   );
@@ -198,7 +257,7 @@ export default function App() {
           ) : (
             <footer className="flex flex-col items-center gap-2 px-4 pb-3 pt-2">
               <PocketedTray pocketed={state.pocketed} />
-              <ControlsHelp phase={state.phase} botTurn={state.botTurn} />
+              <ControlsHelp phase={state.phase} botTurn={state.botTurn} remoteTurn={state.remoteTurn} />
             </footer>
           )}
         </>
@@ -211,6 +270,7 @@ export default function App() {
           resumeShots={state.resumeShots}
           onResume={() => engine.resumeGame()}
           stealth={stealth}
+          session={session}
         />
       )}
     </div>

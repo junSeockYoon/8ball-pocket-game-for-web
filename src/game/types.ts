@@ -1,5 +1,5 @@
 import type { Difficulty } from './bot/types';
-import type { RulesState } from './Rules';
+import type { PlayerIndex, RulesState } from './Rules';
 
 export type GamePhase =
   | 'menu'
@@ -10,11 +10,13 @@ export type GamePhase =
   | 'placing'
   | 'gameover';
 
-export type GameMode = 'bot' | 'local';
+export type GameMode = 'bot' | 'local' | 'online';
 
 export interface GameConfig {
   mode: GameMode;
   difficulty: Difficulty;
+  /** 온라인 대결에서 내 플레이어 번호 (호스트 0, 참가자 1) */
+  me?: PlayerIndex;
 }
 
 export interface Notice {
@@ -37,6 +39,13 @@ export interface GameSnapshot {
   playerNames: [string, string];
   /** 현재 차례가 봇이며 샷을 준비 중인가 */
   botTurn: boolean;
+  /** 온라인 대결에서 상대(또는 끊긴 연결) 때문에 내가 조작할 수 없는 차례인가 */
+  remoteTurn: boolean;
+  /** 온라인 연결 상태 (온라인 대결이 아니면 off) */
+  netStatus: 'off' | 'connected' | 'lost';
+  /** 재대결 요청 여부 */
+  rematchMine: boolean;
+  rematchTheirs: boolean;
   notice: Notice | null;
   endReason: string | null;
   lastShot: ShotReport | null;

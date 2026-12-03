@@ -23,6 +23,8 @@ import { initialRules, PlayerIndex, resolveShot, RulesState, ShotEval } from './
 import { applyShotSpin, clampSpin, NO_SPIN, powerToSpeed, type Spin } from './shot';
 import { ShotRecorder } from './ShotRecorder';
 import { Table } from './Table';
+import { isNum, PROTOCOL_VERSION, validBalls } from '../net/protocol';
+import type { BallPos, NetMsg, SyncPayload } from '../net/protocol';
 import type { GameConfig, GamePhase, GameSnapshot, Notice, ShotReport } from './types';
 
 const MUTE_KEY = 'pool8.muted';
@@ -64,6 +66,11 @@ const BOT_PLACE_TIME = 0.6;
 const BOT_AIM_TIME = 0.8;
 const BOT_PULL_TIME = 0.85;
 const BOT_HOLD_TIME = 0.22;
+
+/** 온라인: 조준 상태를 상대에게 보내는 간격(초) */
+const NET_AIM_INTERVAL = 0.05;
+/** 온라인: 상대 샷의 결과가 먼저 도착했을 때 내 재생이 끝나길 기다리는 최대 시간(ms) */
+const NET_SYNC_WAIT_MS = 4000;
 
 interface BotRun {
   id: number;
@@ -129,6 +136,15 @@ export class GameEngine {
   // 봇
   private botRun: BotRun | null = null;
   private botSeq = 0;
+
+  // 온라인 대결
+  private net: ((msg: NetMsg) => void) | null = null;
+  private netStatus: 'off' | 'connected' | 'lost' = 'off';
+  private netAcc = 0;
+  private lastAimKey = '';
+  private pendingSync: { data: SyncPayload; at: number } | null = null;
+  private rematchMine = false;
+  private rematchTheirs = false;
 
   // UI 상태
   private lastShot: ShotReport | null = null;
@@ -216,12 +232,24 @@ export class GameEngine {
 
   /** 새 게임 시작 (메뉴에서 모드/난이도를 고른 뒤 호출) */
   startGame(config: GameConfig): void {
+    this.config = config.mode === 'online' ? { ...config, mode: 'bot' } : config;
+    this.netStatus = 'off';
+    this.beginGame(null);
+  }
+
+  private beginGame(layout: BallPos[] | null): void {
     this.audio.unlock();
-    this.config = config;
     this.botRun = null;
     this.botSeq++;
     this.balls = createBalls();
+    // 온라인: 충돌 처리 순서가 배열 순서에 좌우되므로 양쪽이 같은 순서(번호순)를 쓴다
+    if (this.online) this.balls.sort((p, q) => p.id - q.id);
+    if (layout) this.restoreBalls(layout);
     this.physics.setBalls(this.balls);
+    this.pendingSync = null;
+    this.rematchMine = false;
+    this.rematchTheirs = false;
+    this.lastAimKey = '';
     this.rules = initialRules();
     this.phase = 'aiming';
     this.power = 0;
@@ -242,12 +270,269 @@ export class GameEngine {
   }
 
   restart(): void {
+    if (this.config.mode === 'online') {
+      this.requestRematch();
+      return;
+    }
     this.startGame(this.config);
+  }
+
+  // --------------------------------------------------------- 온라인 대결
+  /** 연결된 세션으로 메시지를 보내는 함수를 등록한다 (null 이면 해제) */
+  setNetSender(send: ((msg: NetMsg) => void) | null): void {
+    this.net = send;
+  }
+
+  /**
+   * 온라인 게임 시작. 호스트(me=0)는 랙을 만들어 돌려주고 상대에게 보내고,
+   * 참가자(me=1)는 받은 배치로 시작한다.
+   */
+  startOnline(me: PlayerIndex, layout: BallPos[] | null): BallPos[] {
+    this.config = { mode: 'online', difficulty: 'normal', me };
+    this.netStatus = 'connected';
+    this.beginGame(layout);
+    return this.exportBalls();
+  }
+
+  private exportBalls(): BallPos[] {
+    return this.balls.map((b) => ({
+      id: b.id,
+      x: b.x,
+      y: b.y,
+      active: b.active,
+      pocketIndex: b.pocketIndex,
+    }));
+  }
+
+  /** 받은 공 위치로 현재 공들을 맞춘다 (같은 공 객체를 유지해 회전 표시가 튀지 않는다) */
+  private restoreBalls(snaps: BallPos[]): void {
+    for (const s of snaps) {
+      const b = this.balls.find((x) => x.id === s.id);
+      if (!b) continue;
+      b.x = s.x;
+      b.y = s.y;
+      b.halt();
+      if (s.active) {
+        if (!b.active) {
+          b.state = 'active';
+          b.pocketIndex = -1;
+          b.resetOrientation();
+        }
+      } else if (b.active) {
+        b.state = 'pocketed';
+        b.pocketIndex = s.pocketIndex;
+        b.pocketedAt = this.physics.time - 10;
+      }
+    }
+  }
+
+  private get meIndex(): PlayerIndex {
+    return this.config.me ?? 0;
+  }
+
+  private get online(): boolean {
+    return this.config.mode === 'online';
+  }
+
+  /** 상대(또는 끊긴 연결) 때문에 내가 조작할 수 없는 차례인가 */
+  private isRemoteTurn(): boolean {
+    return (
+      this.online &&
+      this.rules.winner === null &&
+      this.phase !== 'menu' &&
+      this.phase !== 'gameover' &&
+      (this.netStatus === 'lost' || this.rules.currentPlayer !== this.meIndex)
+    );
+  }
+
+  /** 봇 또는 상대 차례라서 입력을 받지 않는가 */
+  private isLocked(): boolean {
+    return this.isBotTurn() || this.isRemoteTurn();
+  }
+
+  /** 지금 굴러가는 샷을 상대가 쳤는가 */
+  private isRemoteShooter(): boolean {
+    return this.online && this.rules.currentPlayer !== this.meIndex;
+  }
+
+  /** 연결이 끊어졌다 */
+  onlineDisconnected(): void {
+    if (!this.online || this.phase === 'menu') return;
+    this.netStatus = 'lost';
+    this.pendingSync = null;
+    this.commit();
+  }
+
+  /** 게임이 끝난 뒤 다시 하자고 요청한다. 양쪽이 요청하면 호스트가 새 게임을 연다 */
+  private requestRematch(): void {
+    if (this.phase !== 'gameover' || this.netStatus !== 'connected' || this.rematchMine) return;
+    this.rematchMine = true;
+    this.net?.({ t: 'rematch' });
+    this.maybeRematch();
+    this.commit();
+  }
+
+  private maybeRematch(): void {
+    if (!this.rematchMine || !this.rematchTheirs || this.meIndex !== 0) return;
+    const balls = this.startOnline(0, null);
+    this.net?.({ t: 'start', v: PROTOCOL_VERSION, balls });
+  }
+
+  /** 상대에게서 온 메시지 */
+  handleNet(msg: NetMsg): void {
+    // 상대가 이미 다음 동작으로 넘어갔다면 아직 반영 못 한 샷 결과부터 맞춘다
+    if (this.pendingSync && (msg.t === 'aim' || msg.t === 'shot')) this.applySync(this.pendingSync.data);
+
+    switch (msg.t) {
+      case 'start': {
+        if (msg.v !== PROTOCOL_VERSION || !validBalls(msg.balls)) return;
+        this.startOnline(1, msg.balls);
+        return;
+      }
+      case 'rematch': {
+        if (!this.online) return;
+        this.rematchTheirs = true;
+        this.maybeRematch();
+        this.commit();
+        return;
+      }
+      case 'aim':
+        this.applyRemoteAim(msg);
+        return;
+      case 'shot':
+        this.applyRemoteShot(msg);
+        return;
+      case 'sync':
+        this.receiveSync(msg.d);
+        return;
+    }
+  }
+
+  private remoteInputOk(m: { a: number; p: number; side: number; top: number; cx: number; cy: number }): boolean {
+    return (
+      this.online &&
+      this.netStatus === 'connected' &&
+      this.rules.currentPlayer !== this.meIndex &&
+      isNum(m.a) &&
+      isNum(m.p) &&
+      isNum(m.side) &&
+      isNum(m.top) &&
+      isNum(m.cx) &&
+      isNum(m.cy)
+    );
+  }
+
+  private applyRemoteAim(m: Extract<NetMsg, { t: 'aim' }>): void {
+    if (!this.remoteInputOk(m)) return;
+    if (this.phase !== 'aiming' && this.phase !== 'pulling' && this.phase !== 'placing') return;
+    const cue = this.cueBall;
+    if (!cue.active) return;
+    cue.x = clamp(m.cx, BALL_R, TABLE_W - BALL_R);
+    cue.y = clamp(m.cy, BALL_R, TABLE_H - BALL_R);
+    this.aimAngle = m.a;
+    this.power = clamp(m.p, 0, 1);
+    this.spin = clampSpin(m.side, m.top);
+    if (m.ph === 'placing') {
+      this.phase = 'placing';
+      this.placeValid = this.spotFree(cue.x, cue.y);
+    } else {
+      if (this.phase === 'placing') this.rules = { ...this.rules, ballInHand: false };
+      this.phase = m.ph === 'pulling' ? 'pulling' : 'aiming';
+    }
+    this.commit();
+  }
+
+  private applyRemoteShot(m: Extract<NetMsg, { t: 'shot' }>): void {
+    if (!this.remoteInputOk(m)) return;
+    if (this.phase !== 'aiming' && this.phase !== 'pulling' && this.phase !== 'placing') return;
+    const cue = this.cueBall;
+    cue.x = clamp(m.cx, BALL_R, TABLE_W - BALL_R);
+    cue.y = clamp(m.cy, BALL_R, TABLE_H - BALL_R);
+    cue.halt();
+    this.aimAngle = m.a;
+    this.power = clamp(m.p, 0, 1);
+    this.spin = clampSpin(m.side, m.top);
+    if (this.rules.ballInHand) this.rules = { ...this.rules, ballInHand: false };
+    this.releaseShot();
+  }
+
+  private receiveSync(d: SyncPayload): void {
+    if (!this.online || !this.isRemoteShooter()) return;
+    if (!d || !validBalls(d.balls) || !d.rules || !d.ev) return;
+    this.pendingSync = { data: d, at: performance.now() };
+    this.tryApplySync();
+  }
+
+  /** 내 재생이 끝났거나 너무 오래 기다렸다면 상대가 보낸 최종 상태로 맞춘다 */
+  private tryApplySync(): void {
+    const p = this.pendingSync;
+    if (!p) return;
+    const playing = this.phase === 'rolling' || this.phase === 'striking';
+    const done = this.phase === 'rolling' && !this.physics.isMoving();
+    if (done || !playing || performance.now() - p.at > NET_SYNC_WAIT_MS) this.applySync(p.data);
+  }
+
+  private applySync(d: SyncPayload): void {
+    this.pendingSync = null;
+    this.restoreBalls(d.balls);
+    this.physics.setBalls(this.balls);
+    this.accumulator = 0;
+    this.rules = d.rules;
+    this.pocketed = d.pocketed;
+    this.shots = d.shots;
+    this.power = 0;
+    this.spin = NO_SPIN;
+    this.endReason = d.ev.endReason;
+    this.lastAimKey = '';
+
+    if (d.rules.winner !== null || d.phase === 'gameover') {
+      this.phase = 'gameover';
+      this.showNotice(`${this.nameOf((d.rules.winner ?? d.shooter) as PlayerIndex)} 승리!`, 'win');
+      this.commit();
+      return;
+    }
+    if (d.phase === 'placing') {
+      this.placeValid = this.spotFree(this.cueBall.x, this.cueBall.y);
+      this.phase = 'placing';
+    } else {
+      this.phase = 'aiming';
+    }
+    this.showNotice(
+      this.describeShot(d.shooter, d.ev, d.rules.currentPlayer),
+      d.ev.foul ? 'foul' : d.ev.keepTurn ? 'good' : 'info',
+    );
+    this.updateAimFromMouse();
+    this.commit();
+  }
+
+  /** 내 차례에 조준/파워/타점을 상대 화면에 보여 주기 위해 주기적으로 보낸다 */
+  private netTick(dt: number): void {
+    if (!this.net || !this.online || this.netStatus !== 'connected' || this.isRemoteTurn()) return;
+    if (this.phase !== 'aiming' && this.phase !== 'pulling' && this.phase !== 'placing') return;
+    this.netAcc += dt;
+    if (this.netAcc < NET_AIM_INTERVAL) return;
+    this.netAcc = 0;
+    const c = this.cueBall;
+    const ph = this.phase;
+    const key = [ph, this.aimAngle.toFixed(3), this.power.toFixed(2), this.spin.side, this.spin.top, c.x.toFixed(1), c.y.toFixed(1)].join('|');
+    if (key === this.lastAimKey) return;
+    this.lastAimKey = key;
+    this.net({
+      t: 'aim',
+      ph,
+      a: this.aimAngle,
+      p: this.power,
+      side: this.spin.side,
+      top: this.spin.top,
+      cx: c.x,
+      cy: c.y,
+    });
   }
 
   // ------------------------------------------------- 이어하기 / 회사 모드
   /** 공이 멈춘 지금 상태를 저장한다 (탭을 닫아도 이어할 수 있다) */
   private saveGame(): void {
+    if (this.online) return; // 온라인 대결은 이어하기를 지원하지 않는다
     if (this.phase !== 'aiming' && this.phase !== 'placing') return;
     const data: SaveData = {
       v: 1,
@@ -343,7 +628,7 @@ export class GameEngine {
     if (this.suspended === suspended) return;
     this.suspended = suspended;
     if (suspended) {
-      if (this.phase === 'pulling' && !this.isBotTurn()) this.cancelShot();
+      if (this.phase === 'pulling' && !this.isLocked()) this.cancelShot();
       this.audio.setMuted(true);
     } else {
       this.audio.setMuted(this.muted);
@@ -360,6 +645,10 @@ export class GameEngine {
   openMenu(): void {
     this.botRun = null;
     this.botSeq++;
+    this.pendingSync = null;
+    this.netStatus = 'off';
+    this.rematchMine = false;
+    this.rematchTheirs = false;
     this.phase = 'menu';
     this.power = 0;
     this.notice = null;
@@ -391,7 +680,7 @@ export class GameEngine {
 
   /** 파워 바를 누르기 시작 */
   beginTouchPower(): void {
-    if (!this.touchMode || this.isBotTurn()) return;
+    if (!this.touchMode || this.isLocked()) return;
     if (this.phase !== 'aiming' || !this.cueBall.active) return;
     this.phase = 'pulling';
     this.power = 0;
@@ -399,7 +688,7 @@ export class GameEngine {
   }
 
   setTouchPower(power: number): void {
-    if (!this.touchMode || this.isBotTurn() || this.phase !== 'pulling') return;
+    if (!this.touchMode || this.isLocked() || this.phase !== 'pulling') return;
     const next = clamp(power, 0, 1);
     if (next === this.power) return;
     this.power = next;
@@ -408,13 +697,13 @@ export class GameEngine {
 
   /** 파워 바에서 손을 떼면 발사. 너무 약하면 취소 */
   endTouchPower(): void {
-    if (!this.touchMode || this.isBotTurn()) return;
+    if (!this.touchMode || this.isLocked()) return;
     this.finishPull();
   }
 
   /** 큐볼 타점 지정 (단위 원 안으로 제한). 사람 차례에만 가능 */
   setSpin(side: number, top: number): void {
-    if (this.isBotTurn()) return;
+    if (this.isLocked()) return;
     if (this.phase !== 'aiming' && this.phase !== 'pulling' && this.phase !== 'placing') return;
     const next = clampSpin(Math.round(side * 100) / 100, Math.round(top * 100) / 100);
     if (next.side === this.spin.side && next.top === this.spin.top) return;
@@ -424,7 +713,7 @@ export class GameEngine {
 
   /** 조준을 라디안만큼 돌린다 (터치용 미세 조절) */
   nudgeAim(delta: number): void {
-    if (this.isBotTurn()) return;
+    if (this.isLocked()) return;
     if (this.phase !== 'aiming' && this.phase !== 'pulling') return;
     this.aimAngle += delta;
   }
@@ -437,7 +726,7 @@ export class GameEngine {
 
   /** 터치 배치: 드래그로 옮긴 뒤 버튼으로 확정 */
   confirmPlacement(): void {
-    if (!this.touchMode || this.isBotTurn() || this.phase !== 'placing' || !this.placeValid) return;
+    if (!this.touchMode || this.isLocked() || this.phase !== 'placing' || !this.placeValid) return;
     this.rules = { ...this.rules, ballInHand: false };
     this.phase = 'aiming';
     this.updateAimFromMouse();
@@ -445,6 +734,7 @@ export class GameEngine {
   }
 
   private nameOf(p: PlayerIndex): string {
+    if (this.config.mode === 'online') return p === this.meIndex ? '나' : '상대';
     if (this.config.mode === 'bot') {
       return p === 0 ? '나' : `BOT (${DIFFICULTY_LABEL[this.config.difficulty]})`;
     }
@@ -487,6 +777,10 @@ export class GameEngine {
       rules: this.rules,
       playerNames: this.cachedNames,
       botTurn: this.isBotTurn(),
+      remoteTurn: this.isRemoteTurn(),
+      netStatus: this.netStatus,
+      rematchMine: this.rematchMine,
+      rematchTheirs: this.rematchTheirs,
       notice: this.notice,
       endReason: this.endReason,
       lastShot: this.lastShot,
@@ -501,7 +795,8 @@ export class GameEngine {
   private cachedConfig(): GameConfig {
     if (
       this.configRef.mode !== this.config.mode ||
-      this.configRef.difficulty !== this.config.difficulty
+      this.configRef.difficulty !== this.config.difficulty ||
+      this.configRef.me !== this.config.me
     ) {
       this.configRef = { ...this.config };
     }
@@ -536,7 +831,7 @@ export class GameEngine {
 
   private handlePress(w: Vec2): void {
     if (this.touchMode) this.frozenFocus = { x: this.cueBall.x, y: this.cueBall.y };
-    if (this.isBotTurn()) return;
+    if (this.isLocked()) return;
     if (this.phase === 'placing') {
       this.moveCueTo(w.x, w.y);
       if (this.touchMode || !this.placeValid) return;
@@ -557,7 +852,7 @@ export class GameEngine {
 
   private handleMove(w: Vec2): void {
     this.mouse = w;
-    if (this.isBotTurn()) return;
+    if (this.isLocked()) return;
     if (this.touchMode && this.phase === 'pulling') return;
     if (this.phase === 'aiming') {
       this.updateAimFromMouse();
@@ -574,7 +869,7 @@ export class GameEngine {
 
   private handleRelease(): void {
     this.frozenFocus = null;
-    if (this.touchMode || this.isBotTurn()) return;
+    if (this.touchMode || this.isLocked()) return;
     this.finishPull();
   }
 
@@ -588,7 +883,7 @@ export class GameEngine {
   }
 
   private cancelShot(): void {
-    if (this.isBotTurn() || this.phase !== 'pulling') return;
+    if (this.isLocked() || this.phase !== 'pulling') return;
     this.phase = 'aiming';
     this.power = 0;
     this.updateAimFromMouse();
@@ -597,6 +892,19 @@ export class GameEngine {
 
   /** 당겼던 큐를 놓아 타격 연출을 시작한다 (사람/봇 공통) */
   private releaseShot(): void {
+    // 온라인: 내가 치는 샷이면 상대에게 같은 입력을 보내 같은 장면을 재생하게 한다
+    if (this.online && this.net && !this.isRemoteTurn()) {
+      const c = this.cueBall;
+      this.net({
+        t: 'shot',
+        a: this.aimAngle,
+        p: this.power,
+        side: this.spin.side,
+        top: this.spin.top,
+        cx: c.x,
+        cy: c.y,
+      });
+    }
     this.strikeFromGap = IDLE_GAP + this.power * SHOT.MAX_PULL;
     this.strikeT = 0;
     this.phase = 'striking';
@@ -677,14 +985,17 @@ export class GameEngine {
     }
     if (steps === MAX_STEPS_PER_FRAME) this.accumulator = 0;
 
-    if (this.phase === 'rolling' && !this.physics.isMoving()) this.finishShot();
+    if (this.phase === 'rolling' && !this.physics.isMoving() && !this.isRemoteShooter()) this.finishShot();
+    // 상대가 친 샷: 재생이 끝나면 상대가 보낸 결과로 맞춘다
+    if (this.pendingSync) this.tryApplySync();
+    this.netTick(dt);
 
     // 연출 알파 보간
     const showCue =
       (this.phase === 'aiming' || this.phase === 'pulling' || this.phase === 'striking') &&
       this.cueBall.active;
     this.cueAlpha = lerp(this.cueAlpha, showCue ? 1 : 0, 1 - Math.exp(-dt * (showCue ? 9 : 16)));
-    const showGuide = this.phase === 'aiming' || this.phase === 'pulling';
+    const showGuide = (this.phase === 'aiming' || this.phase === 'pulling') && !this.isRemoteTurn();
     this.guideAlpha = lerp(this.guideAlpha, showGuide ? 1 : 0, 1 - Math.exp(-dt * 18));
   }
 
@@ -692,6 +1003,8 @@ export class GameEngine {
     const cue = this.cueBall;
     const speed = powerToSpeed(this.power);
     applyShotSpin(cue, this.aimAngle, speed, this.spin);
+    // 온라인에서 양쪽 재생이 같도록, 타격 시점부터 스텝을 센다 (프레임 타이밍 잔여분 제거)
+    this.accumulator = 0;
 
     this.activeBefore = this.balls.filter((b) => b.id !== 0 && b.active).map((b) => b.id);
     this.recorder.reset();
@@ -725,8 +1038,9 @@ export class GameEngine {
     const cue = this.cueBall;
     if (ev.winner !== null) {
       this.phase = 'gameover';
-      this.clearSave();
+      if (!this.online) this.clearSave();
       this.showNotice(`${this.nameOf(ev.winner)} 승리!`, 'win');
+      this.sendSync(shooter, ev);
       this.commit();
       return;
     }
@@ -748,16 +1062,46 @@ export class GameEngine {
       this.phase = 'aiming';
     }
 
-    this.showNotice(this.describeShot(shooter, ev), ev.foul ? 'foul' : ev.keepTurn ? 'good' : 'info');
+    this.showNotice(
+      this.describeShot(shooter, ev, ev.state.currentPlayer),
+      ev.foul ? 'foul' : ev.keepTurn ? 'good' : 'info',
+    );
     this.updateAimFromMouse();
     this.saveGame();
+    this.sendSync(shooter, ev);
     this.commit();
     this.maybeStartBot();
   }
 
-  private describeShot(shooter: PlayerIndex, ev: ShotEval): string {
+  /** 온라인: 내 샷의 최종 결과를 상대에게 보낸다 */
+  private sendSync(shooter: PlayerIndex, ev: ShotEval): void {
+    if (!this.online || !this.net) return;
+    this.net({
+      t: 'sync',
+      d: {
+        balls: this.exportBalls(),
+        rules: this.rules,
+        pocketed: this.pocketed,
+        shots: this.shots,
+        phase: this.phase === 'gameover' ? 'gameover' : this.phase === 'placing' ? 'placing' : 'aiming',
+        shooter,
+        ev: {
+          foul: ev.foul,
+          reasons: ev.reasons,
+          keepTurn: ev.keepTurn,
+          assigned: ev.assigned,
+          endReason: ev.endReason,
+        },
+      },
+    });
+  }
+
+  private describeShot(
+    shooter: PlayerIndex,
+    ev: Pick<ShotEval, 'foul' | 'reasons' | 'assigned' | 'keepTurn'>,
+    next: PlayerIndex,
+  ): string {
     const lines: string[] = [];
-    const next = ev.state.currentPlayer;
     if (ev.foul) {
       lines.push(`FOUL · ${ev.reasons[0]}`);
       lines.push(`${this.nameOf(next)} 볼 인 핸드`);
