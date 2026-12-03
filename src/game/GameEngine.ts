@@ -1,0 +1,731 @@
+import { AudioManager } from './AudioManager';
+import { Ball } from './Ball';
+import {
+  BALL_R,
+  FIXED_DT,
+  FOOT_SPOT,
+  HEAD_SPOT,
+  MAX_STEPS_PER_FRAME,
+  PHYSICS,
+  SHOT,
+  TABLE_H,
+  TABLE_W,
+} from './constants';
+import { BotClient } from './bot/BotClient';
+import type { BotInput, BotPlan, Difficulty } from './bot/types';
+import { computeGuide, GuideResult } from './Guide';
+import { InputController } from './InputController';
+import { clamp, easeInQuad, easeOutCubic, lerp, TAU, Vec2 } from './math';
+import { PhysicsEngine } from './PhysicsEngine';
+import { createBalls } from './Rack';
+import { CueState, Renderer } from './Renderer';
+import { initialRules, PlayerIndex, resolveShot, RulesState, ShotEval } from './Rules';
+import { powerToSpeed } from './shot';
+import { ShotRecorder } from './ShotRecorder';
+import { Table } from './Table';
+import type { GameConfig, GamePhase, GameSnapshot, Notice, ShotReport } from './types';
+
+const MUTE_KEY = 'pool8.muted';
+const IDLE_GAP = BALL_R + 4;
+const CONTACT_GAP = BALL_R + 0.4;
+
+/** 봇 연출 타이밍(초) */
+const BOT_MIN_THINK = 0.9;
+const BOT_PLACE_TIME = 0.6;
+const BOT_AIM_TIME = 0.8;
+const BOT_PULL_TIME = 0.85;
+const BOT_HOLD_TIME = 0.22;
+
+interface BotRun {
+  id: number;
+  stage: 'thinking' | 'placing' | 'aiming' | 'pulling';
+  t: number;
+  plan: BotPlan | null;
+  fromX: number;
+  fromY: number;
+  fromAngle: number;
+}
+
+/**
+ * 게임 전체를 구동하는 코어. React 와 무관하며, rAF 루프에서
+ * 입력/봇 → 상태머신 → (고정 스텝) 물리 → 렌더 순으로 진행한다.
+ * UI 는 subscribe / getSnapshot 으로만 상태를 읽는다 (useSyncExternalStore 호환).
+ */
+export class GameEngine {
+  private readonly table = new Table();
+  private balls: Ball[] = createBalls();
+  private readonly audio = new AudioManager();
+  private readonly recorder = new ShotRecorder();
+  private readonly botClient = new BotClient();
+  private readonly physics: PhysicsEngine;
+
+  private renderer: Renderer | null = null;
+  private input: InputController | null = null;
+  private raf = 0;
+  private lastTs = 0;
+  private clock = 0;
+  private accumulator = 0;
+
+  // 설정 / 룰
+  private config: GameConfig = { mode: 'bot', difficulty: 'normal' };
+  private rules: RulesState = initialRules();
+  private activeBefore: number[] = [];
+
+  // 상태머신
+  private phase: GamePhase = 'menu';
+  private aimAngle = 0;
+  private mouse: Vec2 = { x: HEAD_SPOT.x + 200, y: HEAD_SPOT.y };
+  private pullAnchor: Vec2 = { x: 0, y: 0 };
+  private power = 0;
+  private strikeT = 0;
+  private strikeFromGap = IDLE_GAP;
+  private cueAlpha = 0;
+  private guideAlpha = 0;
+  private placeValid = true;
+
+  // 봇
+  private botRun: BotRun | null = null;
+  private botSeq = 0;
+
+  // UI 상태
+  private lastShot: ShotReport | null = null;
+  private pocketed: number[] = [];
+  private shots = 0;
+  private muted = false;
+  private notice: Notice | null = null;
+  private noticeSeq = 0;
+  private endReason: string | null = null;
+
+  // React 연동
+  private listeners = new Set<() => void>();
+  private snapshot: GameSnapshot;
+
+  constructor() {
+    try {
+      this.muted = localStorage.getItem(MUTE_KEY) === '1';
+    } catch {
+      /* ignore */
+    }
+    this.audio.setMuted(this.muted);
+
+    const rec = this.recorder.events;
+    this.physics = new PhysicsEngine(this.table, this.balls, {
+      onBallCollision: (a, b, speed) => {
+        rec.onBallCollision?.(a, b, speed);
+        if (speed >= PHYSICS.MIN_EVENT_SPEED) this.audio.playBallHit(speed);
+      },
+      onCushion: (ball, speed, kind) => {
+        rec.onCushion?.(ball, speed, kind);
+        if (speed >= PHYSICS.MIN_EVENT_SPEED) this.audio.playCushion(speed);
+      },
+      onPocket: (ball, pocket, speed) => {
+        rec.onPocket?.(ball, pocket, speed);
+        this.audio.playPocket(speed);
+        if (!ball.isCue) this.pocketed = [...this.pocketed, ball.id];
+        this.commit();
+      },
+    });
+
+    this.snapshot = this.buildSnapshot();
+  }
+
+  // ------------------------------------------------------------ lifecycle
+  attach(canvas: HTMLCanvasElement): void {
+    this.detach();
+    this.renderer = new Renderer(canvas, this.table);
+    this.input = new InputController(
+      canvas,
+      {
+        onMove: (w) => this.handleMove(w),
+        onPress: (w) => this.handlePress(w),
+        onRelease: () => this.handleRelease(),
+        onCancel: () => this.cancelShot(),
+        onGesture: () => this.audio.unlock(),
+      },
+      (x, y) => this.renderer!.clientToWorld(x, y),
+    );
+    this.input.attach();
+    this.lastTs = 0;
+    this.raf = requestAnimationFrame(this.frame);
+  }
+
+  detach(): void {
+    cancelAnimationFrame(this.raf);
+    this.input?.detach();
+    this.input = null;
+    this.renderer = null;
+  }
+
+  resize(cssW: number, cssH: number): void {
+    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    this.renderer?.resize(cssW, cssH, dpr);
+  }
+
+  // ------------------------------------------------------------- React API
+  subscribe = (fn: () => void): (() => void) => {
+    this.listeners.add(fn);
+    return () => this.listeners.delete(fn);
+  };
+
+  getSnapshot = (): GameSnapshot => this.snapshot;
+
+  /** 새 게임 시작 (메뉴에서 모드/난이도를 고른 뒤 호출) */
+  startGame(config: GameConfig): void {
+    this.audio.unlock();
+    this.config = config;
+    this.botRun = null;
+    this.botSeq++;
+    this.balls = createBalls();
+    this.physics.setBalls(this.balls);
+    this.rules = initialRules();
+    this.phase = 'aiming';
+    this.power = 0;
+    this.pocketed = [];
+    this.shots = 0;
+    this.lastShot = null;
+    this.endReason = null;
+    this.recorder.reset();
+    this.accumulator = 0;
+    this.cueAlpha = 0;
+    this.guideAlpha = 0;
+    this.updateAimFromMouse();
+    this.showNotice(`브레이크 샷!\n${this.nameOf(0)} 차례`, 'info');
+    this.commit();
+    this.maybeStartBot();
+  }
+
+  restart(): void {
+    this.startGame(this.config);
+  }
+
+  openMenu(): void {
+    this.botRun = null;
+    this.botSeq++;
+    this.phase = 'menu';
+    this.power = 0;
+    this.notice = null;
+    this.commit();
+  }
+
+  setMuted(muted: boolean): void {
+    this.muted = muted;
+    this.audio.setMuted(muted);
+    try {
+      localStorage.setItem(MUTE_KEY, muted ? '1' : '0');
+    } catch {
+      /* ignore */
+    }
+    this.commit();
+  }
+
+  toggleMuted(): void {
+    this.audio.unlock();
+    this.setMuted(!this.muted);
+  }
+
+  private nameOf(p: PlayerIndex): string {
+    if (this.config.mode === 'bot') {
+      return p === 0 ? '나' : `BOT (${DIFFICULTY_LABEL[this.config.difficulty]})`;
+    }
+    return `Player ${p + 1}`;
+  }
+
+  private showNotice(text: string, tone: Notice['tone']): void {
+    this.notice = { id: ++this.noticeSeq, text, tone };
+  }
+
+  private commit(): void {
+    const next = this.buildSnapshot();
+    const prev = this.snapshot;
+    if (prev) {
+      let same = true;
+      for (const k of Object.keys(next) as Array<keyof GameSnapshot>) {
+        if (prev[k] !== next[k]) {
+          same = false;
+          break;
+        }
+      }
+      if (same) return;
+    }
+    this.snapshot = next;
+    this.listeners.forEach((l) => l());
+  }
+
+  private cachedNames: [string, string] = ['', ''];
+  private buildSnapshot(): GameSnapshot {
+    const n0 = this.nameOf(0);
+    const n1 = this.nameOf(1);
+    if (this.cachedNames[0] !== n0 || this.cachedNames[1] !== n1) this.cachedNames = [n0, n1];
+    return {
+      phase: this.phase,
+      power: Math.round(this.power * 100) / 100,
+      pocketed: this.pocketed,
+      shots: this.shots,
+      muted: this.muted,
+      config: this.cachedConfig(),
+      rules: this.rules,
+      playerNames: this.cachedNames,
+      botTurn: this.isBotTurn(),
+      notice: this.notice,
+      endReason: this.endReason,
+      lastShot: this.lastShot,
+    };
+  }
+
+  private configRef: GameConfig = this.config;
+  private cachedConfig(): GameConfig {
+    if (
+      this.configRef.mode !== this.config.mode ||
+      this.configRef.difficulty !== this.config.difficulty
+    ) {
+      this.configRef = { ...this.config };
+    }
+    return this.configRef;
+  }
+
+  // ----------------------------------------------------------------- input
+  private get cueBall(): Ball {
+    return this.balls[0];
+  }
+
+  private isBotTurn(): boolean {
+    return (
+      this.config.mode === 'bot' &&
+      this.rules.currentPlayer === 1 &&
+      this.rules.winner === null &&
+      this.phase !== 'menu' &&
+      this.phase !== 'gameover'
+    );
+  }
+
+  private aimDir(): Vec2 {
+    return { x: Math.cos(this.aimAngle), y: Math.sin(this.aimAngle) };
+  }
+
+  private updateAimFromMouse(): void {
+    const c = this.cueBall;
+    const dx = this.mouse.x - c.x;
+    const dy = this.mouse.y - c.y;
+    if (dx * dx + dy * dy > 16) this.aimAngle = Math.atan2(dy, dx);
+  }
+
+  private handleMove(w: Vec2): void {
+    this.mouse = w;
+    if (this.isBotTurn()) return;
+    if (this.phase === 'aiming') {
+      this.updateAimFromMouse();
+    } else if (this.phase === 'pulling') {
+      const d = this.aimDir();
+      // 조준 반대 방향(뒤로)으로 당긴 거리
+      const pull = -((w.x - this.pullAnchor.x) * d.x + (w.y - this.pullAnchor.y) * d.y);
+      this.power = clamp(pull / SHOT.MAX_PULL, 0, 1);
+      this.commit();
+    } else if (this.phase === 'placing') {
+      this.moveCueTo(w.x, w.y);
+    }
+  }
+
+  private handlePress(w: Vec2): void {
+    if (this.isBotTurn()) return;
+    if (this.phase === 'placing') {
+      this.moveCueTo(w.x, w.y);
+      if (this.placeValid) {
+        this.rules = { ...this.rules, ballInHand: false };
+        this.phase = 'aiming';
+        this.updateAimFromMouse();
+        this.commit();
+      }
+      return;
+    }
+    if (this.phase !== 'aiming' || !this.cueBall.active) return;
+    this.updateAimFromMouse();
+    this.phase = 'pulling';
+    this.pullAnchor = w;
+    this.power = 0;
+    this.commit();
+  }
+
+  private handleRelease(): void {
+    if (this.isBotTurn() || this.phase !== 'pulling') return;
+    if (this.power < SHOT.MIN_POWER) {
+      this.cancelShot();
+      return;
+    }
+    this.releaseShot();
+  }
+
+  private cancelShot(): void {
+    if (this.isBotTurn() || this.phase !== 'pulling') return;
+    this.phase = 'aiming';
+    this.power = 0;
+    this.updateAimFromMouse();
+    this.commit();
+  }
+
+  /** 당겼던 큐를 놓아 타격 연출을 시작한다 (사람/봇 공통) */
+  private releaseShot(): void {
+    this.strikeFromGap = IDLE_GAP + this.power * SHOT.MAX_PULL;
+    this.strikeT = 0;
+    this.phase = 'striking';
+    this.commit();
+  }
+
+  // -------------------------------------------------------- cue ball placing
+  private spotFree(x: number, y: number): boolean {
+    if (!this.table.isFreeCircle(x, y, BALL_R)) return false;
+    for (const b of this.balls) {
+      if (b === this.cueBall || !b.active) continue;
+      if (Math.hypot(b.x - x, b.y - y) < BALL_R * 2 + 0.5) return false;
+    }
+    return true;
+  }
+
+  private moveCueTo(x: number, y: number): void {
+    const cue = this.cueBall;
+    cue.x = clamp(x, BALL_R, TABLE_W - BALL_R);
+    cue.y = clamp(y, BALL_R, TABLE_H - BALL_R);
+    cue.vx = 0;
+    cue.vy = 0;
+    this.placeValid = this.spotFree(cue.x, cue.y);
+  }
+
+  /** 기준점에서 가장 가까운 빈자리 (나선 탐색) */
+  private findFreeSpot(px: number, py: number, ignore?: Ball): Vec2 {
+    const free = (x: number, y: number) =>
+      this.table.isFreeCircle(x, y, BALL_R) &&
+      this.balls.every(
+        (b) => b === ignore || !b.active || Math.hypot(b.x - x, b.y - y) > BALL_R * 2 + 1,
+      );
+    if (free(px, py)) return { x: px, y: py };
+    for (let r = BALL_R * 2.2; r < 600; r += BALL_R * 1.1) {
+      for (let a = 0; a < 24; a++) {
+        const th = (a / 24) * TAU;
+        const x = px + Math.cos(th) * r;
+        const y = py + Math.sin(th) * r;
+        if (free(x, y)) return { x, y };
+      }
+    }
+    return { x: px, y: py };
+  }
+
+  // ------------------------------------------------------------------ loop
+  private frame = (ts: number): void => {
+    this.raf = requestAnimationFrame(this.frame);
+    const dt = this.lastTs === 0 ? 1 / 60 : Math.min((ts - this.lastTs) / 1000, 0.05);
+    this.lastTs = ts;
+    this.update(dt);
+    this.draw();
+  };
+
+  private update(dt: number): void {
+    this.clock += dt;
+
+    this.updateBot(dt);
+
+    if (this.phase === 'striking') {
+      this.strikeT += dt;
+      if (this.strikeT >= SHOT.STRIKE_DURATION) this.fire();
+    }
+
+    // 고정 타임스텝 물리 (렌더 프레임과 분리)
+    this.accumulator += dt;
+    let steps = 0;
+    while (this.accumulator >= FIXED_DT && steps < MAX_STEPS_PER_FRAME) {
+      this.physics.step(FIXED_DT);
+      this.accumulator -= FIXED_DT;
+      steps++;
+    }
+    if (steps === MAX_STEPS_PER_FRAME) this.accumulator = 0;
+
+    if (this.phase === 'rolling' && !this.physics.isMoving()) this.finishShot();
+
+    // 연출 알파 보간
+    const showCue =
+      (this.phase === 'aiming' || this.phase === 'pulling' || this.phase === 'striking') &&
+      this.cueBall.active;
+    this.cueAlpha = lerp(this.cueAlpha, showCue ? 1 : 0, 1 - Math.exp(-dt * (showCue ? 9 : 16)));
+    const showGuide = this.phase === 'aiming' || this.phase === 'pulling';
+    this.guideAlpha = lerp(this.guideAlpha, showGuide ? 1 : 0, 1 - Math.exp(-dt * 18));
+  }
+
+  private fire(): void {
+    const cue = this.cueBall;
+    const speed = powerToSpeed(this.power);
+    cue.vx = Math.cos(this.aimAngle) * speed;
+    cue.vy = Math.sin(this.aimAngle) * speed;
+
+    this.activeBefore = this.balls.filter((b) => b.id !== 0 && b.active).map((b) => b.id);
+    this.recorder.reset();
+    this.audio.playCueStrike(this.power);
+    this.shots++;
+    this.phase = 'rolling';
+    this.power = 0;
+    this.notice = null;
+    this.commit();
+  }
+
+  // ----------------------------------------------------------------- rules
+  private finishShot(): void {
+    const report: ShotReport = {
+      ...this.recorder.report,
+      pocketed: [...this.recorder.report.pocketed],
+      cushionBallIds: [...this.recorder.report.cushionBallIds],
+    };
+    this.lastShot = report;
+
+    const prevRules = this.rules;
+    const ev = resolveShot(prevRules, report, this.activeBefore);
+    const shooter = prevRules.currentPlayer;
+
+    if (ev.respot8) this.respotEight();
+
+    this.rules = ev.state;
+    this.endReason = ev.endReason;
+
+    const cue = this.cueBall;
+    if (ev.winner !== null) {
+      this.phase = 'gameover';
+      this.showNotice(`${this.nameOf(ev.winner)} 승리!`, 'win');
+      this.commit();
+      return;
+    }
+
+    if (ev.foul) {
+      // 다음 플레이어가 큐볼을 원하는 곳에 놓는다 (볼 인 핸드)
+      if (!cue.active) {
+        const spot = this.findFreeSpot(HEAD_SPOT.x, HEAD_SPOT.y, cue);
+        cue.x = spot.x;
+        cue.y = spot.y;
+        cue.vx = 0;
+        cue.vy = 0;
+        cue.state = 'active';
+        cue.pocketIndex = -1;
+        cue.resetOrientation();
+      }
+      this.placeValid = this.spotFree(cue.x, cue.y);
+      this.phase = 'placing';
+    } else {
+      this.phase = 'aiming';
+    }
+
+    this.showNotice(this.describeShot(shooter, ev), ev.foul ? 'foul' : ev.keepTurn ? 'good' : 'info');
+    this.updateAimFromMouse();
+    this.commit();
+    this.maybeStartBot();
+  }
+
+  private describeShot(shooter: PlayerIndex, ev: ShotEval): string {
+    const lines: string[] = [];
+    const next = ev.state.currentPlayer;
+    if (ev.foul) {
+      lines.push(`FOUL · ${ev.reasons[0]}`);
+      lines.push(`${this.nameOf(next)} 볼 인 핸드`);
+    } else {
+      if (ev.assigned) {
+        lines.push(
+          `${this.nameOf(shooter)}: ${ev.assigned === 'solids' ? '솔리드(1~7)' : '스트라이프(9~15)'} 배정`,
+        );
+      }
+      lines.push(ev.keepTurn ? `${this.nameOf(next)} 한 번 더!` : `${this.nameOf(next)} 차례`);
+    }
+    return lines.join('\n');
+  }
+
+  /** 브레이크에서 들어간 8번 공을 풋 스팟에 되돌린다 */
+  private respotEight(): void {
+    const eight = this.balls.find((b) => b.id === 8);
+    if (!eight) return;
+    const spot = this.findFreeSpot(FOOT_SPOT.x, FOOT_SPOT.y, eight);
+    eight.x = spot.x;
+    eight.y = spot.y;
+    eight.vx = 0;
+    eight.vy = 0;
+    eight.state = 'active';
+    eight.pocketIndex = -1;
+    this.pocketed = this.pocketed.filter((id) => id !== 8);
+  }
+
+  // -------------------------------------------------------------------- bot
+  private maybeStartBot(): void {
+    if (!this.isBotTurn() || this.botRun) return;
+    if (this.phase !== 'aiming' && this.phase !== 'placing') return;
+
+    const id = ++this.botSeq;
+    const cue = this.cueBall;
+    this.botRun = {
+      id,
+      stage: 'thinking',
+      t: 0,
+      plan: null,
+      fromX: cue.x,
+      fromY: cue.y,
+      fromAngle: this.aimAngle,
+    };
+
+    const input: BotInput = {
+      balls: this.balls
+        .filter((b) => b.active)
+        .map((b) => ({ id: b.id, x: b.x, y: b.y })),
+      ballInHand: this.rules.ballInHand,
+      rules: this.rules,
+      me: 1,
+      difficulty: this.config.difficulty,
+      seed: (Math.random() * 2 ** 31) | 0,
+    };
+
+    this.botClient
+      .plan(input)
+      .then((plan) => {
+        if (this.botRun?.id === id) this.botRun.plan = plan;
+      })
+      .catch(() => {
+        if (this.botRun?.id === id) this.botRun.plan = this.emergencyPlan();
+      });
+    this.commit();
+  }
+
+  /** 계산에 실패했을 때: 가장 가까운 공을 향해 보통 세기로 친다 */
+  private emergencyPlan(): BotPlan {
+    const cue = this.cueBall;
+    let best: Ball | null = null;
+    let bd = Infinity;
+    for (const b of this.balls) {
+      if (b.id === 0 || !b.active) continue;
+      const d = Math.hypot(b.x - cue.x, b.y - cue.y);
+      if (d < bd) {
+        bd = d;
+        best = b;
+      }
+    }
+    const angle = best ? Math.atan2(best.y - cue.y, best.x - cue.x) : 0;
+    return { angle, speed: 900, power: 0.5, placement: null, score: 0, evaluated: 0 };
+  }
+
+  private updateBot(dt: number): void {
+    const r = this.botRun;
+    if (!r) return;
+    if (!this.isBotTurn()) {
+      this.botRun = null;
+      return;
+    }
+    r.t += dt;
+    const cue = this.cueBall;
+
+    switch (r.stage) {
+      case 'thinking': {
+        // 생각 중인 듯 조준선을 살짝 흔든다
+        this.aimAngle += Math.sin(this.clock * 2.3) * dt * 0.22;
+        const plan = r.plan;
+        if (plan && r.t >= BOT_MIN_THINK) {
+          r.t = 0;
+          r.fromX = cue.x;
+          r.fromY = cue.y;
+          r.fromAngle = this.aimAngle;
+          r.stage = plan.placement && this.phase === 'placing' ? 'placing' : 'aiming';
+          if (r.stage === 'aiming' && this.phase === 'placing') this.finishBotPlacement();
+        }
+        break;
+      }
+      case 'placing': {
+        const plan = r.plan!;
+        const k = easeOutCubic(clamp(r.t / BOT_PLACE_TIME, 0, 1));
+        cue.x = lerp(r.fromX, plan.placement!.x, k);
+        cue.y = lerp(r.fromY, plan.placement!.y, k);
+        if (r.t >= BOT_PLACE_TIME) {
+          cue.x = plan.placement!.x;
+          cue.y = plan.placement!.y;
+          this.finishBotPlacement();
+          r.stage = 'aiming';
+          r.t = 0;
+          r.fromAngle = this.aimAngle;
+        }
+        break;
+      }
+      case 'aiming': {
+        const plan = r.plan!;
+        const k = easeOutCubic(clamp(r.t / BOT_AIM_TIME, 0, 1));
+        let diff = plan.angle - r.fromAngle;
+        diff = Math.atan2(Math.sin(diff), Math.cos(diff));
+        this.aimAngle = r.fromAngle + diff * k;
+        if (r.t >= BOT_AIM_TIME) {
+          this.aimAngle = plan.angle;
+          r.stage = 'pulling';
+          r.t = 0;
+          this.phase = 'pulling';
+          this.power = 0;
+          this.commit();
+        }
+        break;
+      }
+      case 'pulling': {
+        const plan = r.plan!;
+        const k = easeOutCubic(clamp(r.t / BOT_PULL_TIME, 0, 1));
+        this.power = plan.power * k;
+        this.commit();
+        if (r.t >= BOT_PULL_TIME + BOT_HOLD_TIME) {
+          this.power = plan.power;
+          this.botRun = null;
+          this.releaseShot();
+        }
+        break;
+      }
+    }
+  }
+
+  private finishBotPlacement(): void {
+    this.rules = { ...this.rules, ballInHand: false };
+    this.phase = 'aiming';
+    this.commit();
+  }
+
+  // ---------------------------------------------------------------- drawing
+  private currentGap(): number {
+    const bob = Math.sin(this.clock * 2.4) * 0.9;
+    switch (this.phase) {
+      case 'pulling':
+        return IDLE_GAP + this.power * SHOT.MAX_PULL;
+      case 'striking': {
+        const t = clamp(this.strikeT / SHOT.STRIKE_DURATION, 0, 1);
+        return lerp(this.strikeFromGap, CONTACT_GAP, easeInQuad(t));
+      }
+      case 'aiming':
+        return IDLE_GAP + bob;
+      default:
+        return IDLE_GAP;
+    }
+  }
+
+  private draw(): void {
+    const r = this.renderer;
+    if (!r) return;
+    const cue = this.cueBall;
+
+    let guide: GuideResult | null = null;
+    if (cue.active && this.guideAlpha > 0.01) {
+      guide = computeGuide(this.table, this.balls, cue, this.aimAngle);
+    }
+    const cueState: CueState | null =
+      cue.active && this.cueAlpha > 0.01
+        ? { x: cue.x, y: cue.y, angle: this.aimAngle, gap: this.currentGap(), alpha: this.cueAlpha }
+        : null;
+
+    r.render({
+      balls: this.balls,
+      physicsTime: this.physics.time,
+      clock: this.clock,
+      guide,
+      guideAlpha: this.guideAlpha,
+      cue: cueState,
+      placing:
+        this.phase === 'placing' || this.botRun?.stage === 'placing'
+          ? { x: cue.x, y: cue.y, valid: this.placeValid || this.isBotTurn() }
+          : null,
+    });
+  }
+}
+
+const DIFFICULTY_LABEL: Record<Difficulty, string> = {
+  easy: '쉬움',
+  normal: '보통',
+  hard: '어려움',
+};

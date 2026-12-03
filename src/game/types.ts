@@ -1,0 +1,57 @@
+import type { Difficulty } from './bot/types';
+import type { RulesState } from './Rules';
+
+export type GamePhase =
+  | 'menu'
+  | 'aiming'
+  | 'pulling'
+  | 'striking'
+  | 'rolling'
+  | 'placing'
+  | 'gameover';
+
+export type GameMode = 'bot' | 'local';
+
+export interface GameConfig {
+  mode: GameMode;
+  difficulty: Difficulty;
+}
+
+export interface Notice {
+  id: number;
+  text: string;
+  tone: 'info' | 'good' | 'foul' | 'win';
+}
+
+/** React UI가 구독하는 불변 스냅샷 */
+export interface GameSnapshot {
+  phase: GamePhase;
+  /** 0..1 */
+  power: number;
+  /** 포켓에 들어간 공 번호(큐볼 제외, 들어간 순서) */
+  pocketed: number[];
+  shots: number;
+  muted: boolean;
+  config: GameConfig;
+  rules: RulesState;
+  playerNames: [string, string];
+  /** 현재 차례가 봇이며 샷을 준비 중인가 */
+  botTurn: boolean;
+  notice: Notice | null;
+  endReason: string | null;
+  lastShot: ShotReport | null;
+}
+
+/** 한 번의 샷에서 발생한 사건 기록 — 룰 판정의 입력 */
+export interface ShotReport {
+  /** 큐볼이 처음 접촉한 공 번호 (접촉 없으면 null) */
+  firstContact: number | null;
+  /** 이번 샷에서 포켓에 들어간 공 번호 (큐볼 = 0 포함, 들어간 순서) */
+  pocketed: number[];
+  /** 쿠션/조에 닿은 총 횟수 */
+  cushionHits: number;
+  /** 쿠션에 한 번이라도 닿은 공 번호(중복 없음, 큐볼 포함) */
+  cushionBallIds: number[];
+  /** 큐볼의 첫 접촉 이후 쿠션에 닿았거나 포켓에 공이 들어갔는가 */
+  cushionAfterContact: boolean;
+}

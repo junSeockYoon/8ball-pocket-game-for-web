@@ -1,0 +1,366 @@
+import {
+  CUSHION_THICK,
+  FRAME_MARGIN,
+  HEAD_SPOT,
+  FOOT_SPOT,
+  TABLE_H,
+  TABLE_W,
+  VIEW_H,
+  VIEW_W,
+} from './constants';
+import { createRng } from './math';
+import { Table } from './Table';
+
+/** 프레임 모서리 둥글기 */
+export const FRAME_RADIUS = 34;
+
+/**
+ * 변하지 않는 테이블(우드 프레임, 펠트, 쿠션, 다이아몬드, 포켓)을 오프스크린 캔버스에 한 번만 그린다.
+ * 월드 좌표계: (0,0) = 펠트 좌상단, 단위는 월드 유닛.
+ */
+export class TableLayer {
+  readonly canvas = document.createElement('canvas');
+
+  build(table: Table, pxScale: number): void {
+    const cv = this.canvas;
+    cv.width = Math.max(1, Math.ceil(VIEW_W * pxScale));
+    cv.height = Math.max(1, Math.ceil(VIEW_H * pxScale));
+    const ctx = cv.getContext('2d')!;
+    ctx.setTransform(1, 0, 0, 1, 0, 0);
+    ctx.clearRect(0, 0, cv.width, cv.height);
+    ctx.setTransform(pxScale, 0, 0, pxScale, FRAME_MARGIN * pxScale, FRAME_MARGIN * pxScale);
+
+    this.drawWood(ctx);
+    this.drawFelt(ctx, table, pxScale);
+    this.drawCushions(ctx, table, pxScale);
+    this.drawDiamonds(ctx);
+    this.drawPockets(ctx, table);
+  }
+
+  // ---------------------------------------------------------------- wood
+  private drawWood(ctx: CanvasRenderingContext2D): void {
+    const M = FRAME_MARGIN;
+    const W = TABLE_W;
+    const H = TABLE_H;
+    const rng = createRng(20240601);
+
+    ctx.save();
+    roundRect(ctx, -M, -M, W + 2 * M, H + 2 * M, FRAME_RADIUS);
+    const base = ctx.createLinearGradient(-M, -M, W + M, H + M);
+    base.addColorStop(0, '#6a3b1c');
+    base.addColorStop(0.45, '#57301a');
+    base.addColorStop(1, '#3d2012');
+    ctx.fillStyle = base;
+    ctx.fill();
+    ctx.clip();
+
+    // 나뭇결: 상/하 레일은 가로, 좌/우 레일은 세로로
+    const bands: Array<[number, number, number, number, boolean]> = [
+      [-M, -M, W + 2 * M, M, true],
+      [-M, H, W + 2 * M, M, true],
+      [-M, -M, M, H + 2 * M, false],
+      [W, -M, M, H + 2 * M, false],
+    ];
+    for (const [bx, by, bw, bh, horizontal] of bands) {
+      ctx.save();
+      ctx.beginPath();
+      ctx.rect(bx, by, bw, bh);
+      ctx.clip();
+      const count = horizontal ? 150 : 70;
+      for (let i = 0; i < count; i++) {
+        const dark = rng() < 0.7;
+        ctx.strokeStyle = dark
+          ? `rgba(20,8,2,${0.05 + rng() * 0.12})`
+          : `rgba(190,120,60,${0.03 + rng() * 0.08})`;
+        ctx.lineWidth = 0.3 + rng() * 1.3;
+        ctx.beginPath();
+        if (horizontal) {
+          const y = by + rng() * bh;
+          const wob = (rng() - 0.5) * 5;
+          ctx.moveTo(bx, y);
+          ctx.bezierCurveTo(bx + bw * 0.3, y + wob, bx + bw * 0.65, y - wob, bx + bw, y + wob * 0.4);
+        } else {
+          const x = bx + rng() * bw;
+          const wob = (rng() - 0.5) * 5;
+          ctx.moveTo(x, by);
+          ctx.bezierCurveTo(x + wob, by + bh * 0.3, x - wob, by + bh * 0.65, x + wob * 0.4, by + bh);
+        }
+        ctx.stroke();
+      }
+      ctx.restore();
+    }
+
+    // 광택
+    const sheen = ctx.createLinearGradient(-M, -M, W + M, H + M);
+    sheen.addColorStop(0, 'rgba(255,230,190,0.16)');
+    sheen.addColorStop(0.4, 'rgba(255,230,190,0.02)');
+    sheen.addColorStop(1, 'rgba(0,0,0,0.28)');
+    ctx.fillStyle = sheen;
+    ctx.fillRect(-M, -M, W + 2 * M, H + 2 * M);
+    ctx.restore();
+
+    // 바깥 베벨
+    ctx.save();
+    roundRect(ctx, -M + 1, -M + 1, W + 2 * M - 2, H + 2 * M - 2, FRAME_RADIUS - 1);
+    ctx.lineWidth = 2;
+    const bevel = ctx.createLinearGradient(-M, -M, W + M, H + M);
+    bevel.addColorStop(0, 'rgba(255,225,180,0.55)');
+    bevel.addColorStop(0.5, 'rgba(255,225,180,0.08)');
+    bevel.addColorStop(1, 'rgba(0,0,0,0.65)');
+    ctx.strokeStyle = bevel;
+    ctx.stroke();
+    ctx.restore();
+
+    // 레일 안쪽 모서리(쿠션이 들어가는 홈)
+    const g = CUSHION_THICK;
+    ctx.save();
+    roundRect(ctx, -g - 2, -g - 2, W + 2 * g + 4, H + 2 * g + 4, 8);
+    ctx.lineWidth = 3;
+    ctx.strokeStyle = 'rgba(0,0,0,0.65)';
+    ctx.stroke();
+    roundRect(ctx, -g - 4.5, -g - 4.5, W + 2 * g + 9, H + 2 * g + 9, 10);
+    ctx.lineWidth = 1.2;
+    ctx.strokeStyle = 'rgba(255,220,170,0.22)';
+    ctx.stroke();
+    ctx.restore();
+  }
+
+  // ---------------------------------------------------------------- felt
+  private drawFelt(ctx: CanvasRenderingContext2D, table: Table, pxScale: number): void {
+    const W = TABLE_W;
+    const H = TABLE_H;
+    const g = CUSHION_THICK;
+
+    ctx.save();
+    ctx.beginPath();
+    ctx.rect(-g, -g, W + 2 * g, H + 2 * g);
+    ctx.clip();
+
+    const felt = ctx.createRadialGradient(W / 2, H / 2, 20, W / 2, H / 2, W * 0.62);
+    felt.addColorStop(0, '#2f8ad0');
+    felt.addColorStop(0.55, '#1f70b4');
+    felt.addColorStop(1, '#12528f');
+    ctx.fillStyle = felt;
+    ctx.fillRect(-g, -g, W + 2 * g, H + 2 * g);
+
+    // 펠트 섬유 노이즈
+    const noise = makeNoise(160, createRng(99));
+    const pattern = ctx.createPattern(noise, 'repeat');
+    if (pattern) {
+      pattern.setTransform(new DOMMatrix().scale(1 / pxScale));
+      ctx.globalAlpha = 0.55;
+      ctx.fillStyle = pattern;
+      ctx.fillRect(-g, -g, W + 2 * g, H + 2 * g);
+      ctx.globalAlpha = 1;
+    }
+
+    // 조명 비네트
+    const vig = ctx.createRadialGradient(W / 2, H / 2, W * 0.12, W / 2, H / 2, W * 0.66);
+    vig.addColorStop(0, 'rgba(255,255,255,0.10)');
+    vig.addColorStop(0.6, 'rgba(0,0,0,0.0)');
+    vig.addColorStop(1, 'rgba(0,10,30,0.36)');
+    ctx.fillStyle = vig;
+    ctx.fillRect(-g, -g, W + 2 * g, H + 2 * g);
+
+    // 헤드 스트링 / 스팟
+    ctx.strokeStyle = 'rgba(255,255,255,0.11)';
+    ctx.lineWidth = 1.2;
+    ctx.beginPath();
+    ctx.moveTo(HEAD_SPOT.x, 0);
+    ctx.lineTo(HEAD_SPOT.x, H);
+    ctx.stroke();
+    ctx.fillStyle = 'rgba(255,255,255,0.28)';
+    for (const [sx, sy] of [
+      [HEAD_SPOT.x, HEAD_SPOT.y],
+      [W / 2, H / 2],
+      [FOOT_SPOT.x, FOOT_SPOT.y],
+    ]) {
+      ctx.beginPath();
+      ctx.arc(sx, sy, 3, 0, Math.PI * 2);
+      ctx.fill();
+    }
+
+    // 포켓 주변의 어두운 그림자 (입체감)
+    for (const p of table.pockets) {
+      const r = p.kind === 'corner' ? 84 : 72;
+      const sh = ctx.createRadialGradient(p.x, p.y, 8, p.x, p.y, r);
+      sh.addColorStop(0, 'rgba(0,0,0,0.55)');
+      sh.addColorStop(0.5, 'rgba(0,0,0,0.22)');
+      sh.addColorStop(1, 'rgba(0,0,0,0)');
+      ctx.fillStyle = sh;
+      ctx.fillRect(p.x - r, p.y - r, r * 2, r * 2);
+    }
+    ctx.restore();
+  }
+
+  // ------------------------------------------------------------- cushions
+  private drawCushions(ctx: CanvasRenderingContext2D, table: Table, pxScale: number): void {
+    const CT = CUSHION_THICK;
+    for (const r of table.rails) {
+      ctx.save();
+
+      // 쿠션이 펠트 위에 드리우는 그림자
+      ctx.shadowColor = 'rgba(0,0,10,0.5)';
+      ctx.shadowBlur = 9 * pxScale;
+      ctx.shadowOffsetX = -r.ox * 3.5 * pxScale;
+      ctx.shadowOffsetY = -r.oy * 3.5 * pxScale;
+
+      const mx = (r.ax + r.bx) / 2;
+      const my = (r.ay + r.by) / 2;
+      const grad = ctx.createLinearGradient(mx, my, mx + r.ox * CT, my + r.oy * CT);
+      grad.addColorStop(0, '#2279be');
+      grad.addColorStop(0.18, '#1a69ad');
+      grad.addColorStop(1, '#0c4378');
+      ctx.fillStyle = grad;
+      ctx.beginPath();
+      ctx.moveTo(r.ax, r.ay);
+      ctx.lineTo(r.bx, r.by);
+      ctx.lineTo(r.jbx, r.jby);
+      ctx.lineTo(r.jax, r.jay);
+      ctx.closePath();
+      ctx.fill();
+      ctx.restore();
+
+      // 외곽/조 라인
+      ctx.save();
+      ctx.lineJoin = 'round';
+      ctx.strokeStyle = 'rgba(0,10,30,0.55)';
+      ctx.lineWidth = 1.4;
+      ctx.beginPath();
+      ctx.moveTo(r.ax, r.ay);
+      ctx.lineTo(r.jax, r.jay);
+      ctx.lineTo(r.jbx, r.jby);
+      ctx.lineTo(r.bx, r.by);
+      ctx.stroke();
+
+      // 쿠션 코 하이라이트
+      ctx.strokeStyle = 'rgba(190,225,255,0.38)';
+      ctx.lineWidth = 1.6;
+      ctx.beginPath();
+      ctx.moveTo(r.ax - r.ox * -0.8, r.ay - r.oy * -0.8);
+      ctx.lineTo(r.bx - r.ox * -0.8, r.by - r.oy * -0.8);
+      ctx.stroke();
+      ctx.restore();
+    }
+  }
+
+  // ------------------------------------------------------------- diamonds
+  private drawDiamonds(ctx: CanvasRenderingContext2D): void {
+    const W = TABLE_W;
+    const H = TABLE_H;
+    const off = CUSHION_THICK + (FRAME_MARGIN - CUSHION_THICK) / 2;
+    const pts: Array<[number, number]> = [];
+    for (let i = 1; i <= 7; i++) {
+      if (i === 4) continue;
+      const x = (W * i) / 8;
+      pts.push([x, -off], [x, H + off]);
+    }
+    for (let j = 1; j <= 3; j++) {
+      const y = (H * j) / 4;
+      pts.push([-off, y], [W + off, y]);
+    }
+    for (const [x, y] of pts) {
+      ctx.save();
+      ctx.translate(x, y);
+      ctx.shadowColor = 'rgba(0,0,0,0.5)';
+      ctx.shadowBlur = 2;
+      ctx.shadowOffsetY = 1;
+      ctx.beginPath();
+      ctx.moveTo(0, -6.5);
+      ctx.lineTo(4.6, 0);
+      ctx.lineTo(0, 6.5);
+      ctx.lineTo(-4.6, 0);
+      ctx.closePath();
+      const gr = ctx.createLinearGradient(-4, -6, 4, 6);
+      gr.addColorStop(0, '#fbf4de');
+      gr.addColorStop(0.55, '#d9c9a0');
+      gr.addColorStop(1, '#a48d5e');
+      ctx.fillStyle = gr;
+      ctx.fill();
+      ctx.shadowColor = 'transparent';
+      ctx.lineWidth = 0.7;
+      ctx.strokeStyle = 'rgba(40,20,5,0.6)';
+      ctx.stroke();
+      ctx.restore();
+    }
+  }
+
+  // -------------------------------------------------------------- pockets
+  private drawPockets(ctx: CanvasRenderingContext2D, table: Table): void {
+    for (const p of table.pockets) {
+      const rv = p.radius + (p.kind === 'corner' ? 7 : 5);
+
+      // 가죽/황동 링
+      ctx.save();
+      ctx.beginPath();
+      ctx.arc(p.x, p.y, rv + 5, 0, Math.PI * 2);
+      const ring = ctx.createLinearGradient(p.x - rv, p.y - rv, p.x + rv, p.y + rv);
+      ring.addColorStop(0, '#e1bd78');
+      ring.addColorStop(0.4, '#7a5a26');
+      ring.addColorStop(1, '#2d1d09');
+      ctx.fillStyle = ring;
+      ctx.shadowColor = 'rgba(0,0,0,0.6)';
+      ctx.shadowBlur = 6;
+      ctx.fill();
+      ctx.restore();
+
+      // 구멍
+      ctx.save();
+      ctx.beginPath();
+      ctx.arc(p.x, p.y, rv, 0, Math.PI * 2);
+      const hole = ctx.createRadialGradient(p.x - rv * 0.25, p.y - rv * 0.3, rv * 0.1, p.x, p.y, rv);
+      hole.addColorStop(0, '#000');
+      hole.addColorStop(0.7, '#020202');
+      hole.addColorStop(1, '#14100c');
+      ctx.fillStyle = hole;
+      ctx.fill();
+      // 안쪽 림 그림자
+      ctx.lineWidth = 2.5;
+      ctx.strokeStyle = 'rgba(0,0,0,0.85)';
+      ctx.stroke();
+      ctx.restore();
+    }
+  }
+}
+
+function roundRect(
+  ctx: CanvasRenderingContext2D,
+  x: number,
+  y: number,
+  w: number,
+  h: number,
+  r: number,
+): void {
+  ctx.beginPath();
+  ctx.moveTo(x + r, y);
+  ctx.lineTo(x + w - r, y);
+  ctx.arcTo(x + w, y, x + w, y + r, r);
+  ctx.lineTo(x + w, y + h - r);
+  ctx.arcTo(x + w, y + h, x + w - r, y + h, r);
+  ctx.lineTo(x + r, y + h);
+  ctx.arcTo(x, y + h, x, y + h - r, r);
+  ctx.lineTo(x, y + r);
+  ctx.arcTo(x, y, x + r, y, r);
+  ctx.closePath();
+}
+
+function makeNoise(size: number, rng: () => number): HTMLCanvasElement {
+  const c = document.createElement('canvas');
+  c.width = size;
+  c.height = size;
+  const g = c.getContext('2d')!;
+  const img = g.createImageData(size, size);
+  for (let i = 0; i < size * size; i++) {
+    const v = rng();
+    const light = v > 0.5;
+    const a = Math.abs(v - 0.5) * 2; // 0..1
+    img.data[i * 4] = light ? 255 : 0;
+    img.data[i * 4 + 1] = light ? 255 : 10;
+    img.data[i * 4 + 2] = light ? 255 : 40;
+    img.data[i * 4 + 3] = Math.floor(a * a * 34);
+  }
+  g.putImageData(img, 0, 0);
+  return c;
+}
+
+export { roundRect };

@@ -1,0 +1,45 @@
+@import 'tailwindcss';
+
+:root {
+  color-scheme: dark;
+}
+
+html,
+body,
+#root {
+  height: 100%;
+}
+
+body {
+  margin: 0;
+  background: #070b14;
+  font-family: 'Segoe UI', 'Pretendard', system-ui, -apple-system, 'Apple SD Gothic Neo',
+    'Malgun Gothic', sans-serif;
+  overflow: hidden;
+  -webkit-font-smoothing: antialiased;
+}
+
+canvas {
+  touch-action: none;
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+.table-stage {
+  background:
+    radial-gradient(ellipse 80% 70% at 50% 45%, rgba(40, 70, 120, 0.35), transparent 70%),
+    radial-gradient(ellipse at 50% 120%, rgba(0, 0, 0, 0.7), transparent 60%),
+    #0a0f1c;
+}
+
+@keyframes toast-pop {
+  0% { opacity: 0; transform: translateY(-14px) scale(0.92); }
+  12% { opacity: 1; transform: translateY(0) scale(1.03); }
+  20% { transform: scale(1); }
+  86% { opacity: 1; }
+  100% { opacity: 0.0; }
+}
+.toast-pop {
+  animation: toast-pop 2.8s ease-out both;
+}
+

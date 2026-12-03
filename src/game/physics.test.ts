@@ -1,0 +1,178 @@
+import { describe, expect, it } from 'vitest';
+import { Ball } from './Ball';
+import { BALL_R, FOOT_SPOT, HEAD_SPOT, PHYSICS, TABLE_H, TABLE_W } from './constants';
+import { createRng } from './math';
+import { PhysicsEngine } from './PhysicsEngine';
+import { createBalls } from './Rack';
+import { Table } from './Table';
+
+const FRAME = 1 / 60;
+
+function simulate(engine: PhysicsEngine, seconds: number, onFrame?: () => void): void {
+  const frames = Math.round(seconds / FRAME);
+  for (let i = 0; i < frames; i++) {
+    engine.step(FRAME);
+    onFrame?.();
+  }
+}
+
+function launch(ball: Ball, angle: number, speed: number): void {
+  ball.vx = Math.cos(angle) * speed;
+  ball.vy = Math.sin(angle) * speed;
+}
+
+describe('PhysicsEngine', () => {
+  const table = new Table();
+
+  it('프레임당 최소 8회 서브스텝으로 쪼갠다', () => {
+    const cue = new Ball(0, 200, 250);
+    const engine = new PhysicsEngine(table, [cue]);
+    launch(cue, 0, 100);
+    engine.step(FRAME);
+    expect(engine.lastSubsteps).toBeGreaterThanOrEqual(PHYSICS.MIN_SUBSTEPS);
+    launch(cue, 0, 2500);
+    engine.step(FRAME);
+    expect(engine.lastSubsteps).toBeGreaterThan(PHYSICS.MIN_SUBSTEPS);
+  });
+
+  it('최고속 공도 쿠션을 통과(터널링)하지 않는다', () => {
+    for (let a = 0; a < 40; a++) {
+      const cue = new Ball(0, 300 + a * 10, 250);
+      const engine = new PhysicsEngine(table, [cue]);
+      // 포켓 입구를 피하는 각도들
+      launch(cue, 0.25 + a * 0.071, 2500);
+      let escaped = false;
+      simulate(engine, 12, () => {
+        if (cue.active && (cue.x < -1 || cue.x > TABLE_W + 1 || cue.y < -1 || cue.y > TABLE_H + 1)) {
+          escaped = true;
+        }
+      });
+      expect(escaped).toBe(false);
+    }
+  });
+
+  it('정면 충돌에서 운동량이 보존되고(e<1이라 에너지는 감소) 겹치지 않는다', () => {
+    const a = new Ball(0, 300, 250);
+    const b = new Ball(1, 500, 250);
+    const engine = new PhysicsEngine(table, [a, b]);
+    a.vx = 600;
+    // 충돌이 일어나는 프레임 직전/직후의 운동량 비교 (마찰은 한 프레임 분량만 개입)
+    let p0 = a.vx + b.vx;
+    for (let i = 0; i < 120 && b.vx === 0; i++) {
+      p0 = a.vx + b.vx;
+      engine.step(FRAME);
+    }
+    const p1 = a.vx + b.vx;
+    expect(b.vx).toBeGreaterThan(0);
+    expect(p1).toBeGreaterThan(p0 * 0.97);
+    expect(p1).toBeLessThanOrEqual(p0);
+    expect(b.vx).toBeGreaterThan(a.vx);
+    expect(Math.hypot(a.x - b.x, a.y - b.y)).toBeGreaterThanOrEqual(BALL_R * 2 - 0.05);
+  });
+
+  it('겹쳐 생성된 공은 위치 보정으로 분리된다', () => {
+    const a = new Ball(0, 400, 250);
+    const b = new Ball(1, 408, 250);
+    const engine = new PhysicsEngine(table, [a, b]);
+    a.vx = 30; // 한쪽이 움직이면 보정 루프가 동작
+    engine.step(FRAME);
+    expect(Math.hypot(a.x - b.x, a.y - b.y)).toBeGreaterThanOrEqual(BALL_R * 2 - 0.05);
+  });
+
+  it('속도가 임계값 이하가 되면 vx = vy = 0 으로 완전 정지한다', () => {
+    const cue = new Ball(0, 200, 250);
+    const engine = new PhysicsEngine(table, [cue]);
+    launch(cue, 0.4, 700);
+    simulate(engine, 20);
+    expect(cue.vx).toBe(0);
+    expect(cue.vy).toBe(0);
+    expect(engine.isMoving()).toBe(false);
+  });
+
+  it('쿠션 반사: 입사각 = 반사각 (손실 감안)', () => {
+    const cue = new Ball(0, 500, 250);
+    const engine = new PhysicsEngine(table, [cue]);
+    // 아래쪽 쿠션(y=H)을 45°로 때린다
+    launch(cue, Math.PI / 4, 1000);
+    let bounced = false;
+    let before = { vx: cue.vx, vy: cue.vy };
+    for (let i = 0; i < 300 && !bounced; i++) {
+      before = { vx: cue.vx, vy: cue.vy };
+      engine.step(FRAME);
+      if (cue.vy < 0) bounced = true;
+    }
+    expect(bounced).toBe(true);
+    // 법선 성분은 반발계수(0.66~0.86)만큼, 접선 성분은 거의 보존
+    const eN = -cue.vy / before.vy;
+    expect(eN).toBeGreaterThan(0.6);
+    expect(eN).toBeLessThan(0.9);
+    expect(cue.vx / before.vx).toBeGreaterThan(0.9);
+    expect(cue.vx / before.vx).toBeLessThan(1.02);
+  });
+
+  it('코너 포켓 대각선 샷은 포켓에 들어간다', () => {
+    const cue = new Ball(0, 200, 200);
+    const engine = new PhysicsEngine(table, [cue]);
+    launch(cue, Math.atan2(-200, -200), 700);
+    simulate(engine, 3);
+    expect(cue.state).toBe('pocketed');
+    expect(cue.pocketIndex).toBe(0);
+  });
+
+  it('사이드 포켓 직선 샷은 포켓에 들어간다', () => {
+    const cue = new Ball(0, 500, 300);
+    const engine = new PhysicsEngine(table, [cue]);
+    launch(cue, -Math.PI / 2, 600);
+    simulate(engine, 3);
+    expect(cue.state).toBe('pocketed');
+    expect(cue.pocketIndex).toBe(1);
+  });
+
+  it('브레이크 샷 후 어떤 공도 테이블 밖으로 사라지거나 겹치지 않는다', () => {
+    for (let seed = 1; seed <= 12; seed++) {
+      const rand = createRng(seed);
+      const balls = createBalls(rand);
+      const engine = new PhysicsEngine(table, balls);
+      const cue = balls[0];
+      const aim = (rand() - 0.5) * 0.04;
+      launch(cue, aim, 2500);
+      let escaped = false;
+      simulate(engine, 40, () => {
+        for (const b of balls) {
+          if (!b.active) continue;
+          if (b.x < -BALL_R || b.x > TABLE_W + BALL_R || b.y < -BALL_R || b.y > TABLE_H + BALL_R) {
+            escaped = true;
+          }
+        }
+      });
+      expect(escaped).toBe(false);
+      expect(engine.isMoving()).toBe(false);
+      const act = balls.filter((b) => b.active);
+      for (let i = 0; i < act.length; i++) {
+        for (let j = i + 1; j < act.length; j++) {
+          const d = Math.hypot(act[i].x - act[j].x, act[i].y - act[j].y);
+          expect(d).toBeGreaterThan(BALL_R * 2 - 0.5);
+        }
+      }
+    }
+  });
+
+  it('랙 구성: 15개, 8번 중앙, 뒷줄 양끝은 솔리드/스트라이프', () => {
+    for (let seed = 1; seed <= 30; seed++) {
+      const balls = createBalls(createRng(seed));
+      expect(balls).toHaveLength(16);
+      const ids = balls.map((b) => b.id).sort((x, y) => x - y);
+      expect(ids).toEqual(Array.from({ length: 16 }, (_, i) => i));
+      const eight = balls.find((b) => b.id === 8)!;
+      expect(eight.x).toBeCloseTo(FOOT_SPOT.x + 2 * ((BALL_R * 2 + 0.25) * Math.sqrt(3)) / 2, 5);
+      expect(eight.y).toBeCloseTo(FOOT_SPOT.y, 5);
+      const back = balls.slice(1).filter((b) => b.x > FOOT_SPOT.x + 4 * 20);
+      expect(back).toHaveLength(5);
+      const corners = [back.reduce((m, b) => (b.y < m.y ? b : m)), back.reduce((m, b) => (b.y > m.y ? b : m))];
+      expect(corners.filter((c) => c.isSolid)).toHaveLength(1);
+      expect(corners.filter((c) => c.isStripe)).toHaveLength(1);
+    }
+    expect(createBalls()[0].x).toBe(HEAD_SPOT.x);
+  });
+});
+

@@ -1,0 +1,400 @@
+import { Ball } from './Ball';
+import { BallSpriteRenderer } from './BallSprite';
+import { BALL_R, FRAME_MARGIN, VIEW_H, VIEW_W } from './constants';
+import { GuideResult } from './Guide';
+import { clamp, easeInQuad } from './math';
+import { Table } from './Table';
+import { FRAME_RADIUS, roundRect, TableLayer } from './TableLayer';
+
+export interface CueState {
+  /** 큐볼 중심 */
+  x: number;
+  y: number;
+  /** 샷 방향(라디안). 큐대는 반대편에 놓인다 */
+  angle: number;
+  /** 큐볼 중심에서 큐 팁까지의 거리 */
+  gap: number;
+  alpha: number;
+}
+
+export interface RenderState {
+  balls: Ball[];
+  /** 물리 시계(초) — 포켓 낙하 애니메이션 기준 */
+  physicsTime: number;
+  /** 연출용 실시간 시계(초) */
+  clock: number;
+  guide: GuideResult | null;
+  guideAlpha: number;
+  cue: CueState | null;
+  /** 볼 인 핸드로 큐볼을 놓는 중이면 큐볼 위치와 유효 여부 */
+  placing: { x: number; y: number; valid: boolean } | null;
+}
+
+const POCKET_FALL_TIME = 0.34;
+const CUE_LENGTH = 560;
+
+export class Renderer {
+  private readonly ctx: CanvasRenderingContext2D;
+  private readonly layer = new TableLayer();
+  private readonly sprites = new BallSpriteRenderer();
+  private shadowSprite: HTMLCanvasElement | null = null;
+
+  private dpr = 1;
+  private cssW = 0;
+  private scale = 1;
+  private offX = 0;
+  private offY = 0;
+  private pxScale = 1;
+
+  constructor(
+    private readonly canvas: HTMLCanvasElement,
+    private readonly table: Table,
+  ) {
+    this.ctx = canvas.getContext('2d')!;
+  }
+
+  resize(cssW: number, cssH: number, dpr: number): void {
+    if (cssW <= 0 || cssH <= 0) return;
+    this.cssW = cssW;
+    this.dpr = dpr;
+    this.canvas.width = Math.round(cssW * dpr);
+    this.canvas.height = Math.round(cssH * dpr);
+
+    const fit = 0.965;
+    this.scale = Math.min((cssW * fit) / VIEW_W, (cssH * fit) / VIEW_H);
+    this.offX = (cssW - VIEW_W * this.scale) / 2;
+    this.offY = (cssH - VIEW_H * this.scale) / 2;
+    this.pxScale = this.scale * dpr;
+
+    this.layer.build(this.table, this.pxScale);
+    this.sprites.configure(BALL_R * this.pxScale);
+    this.buildShadowSprite();
+  }
+
+  /** 브라우저 클라이언트 좌표 → 월드 좌표 (0,0 = 펠트 좌상단) */
+  clientToWorld(clientX: number, clientY: number): { x: number; y: number } {
+    const rect = this.canvas.getBoundingClientRect();
+    const px = clientX - rect.left;
+    const py = clientY - rect.top;
+    return {
+      x: (px - this.offX) / this.scale - FRAME_MARGIN,
+      y: (py - this.offY) / this.scale - FRAME_MARGIN,
+    };
+  }
+
+  private buildShadowSprite(): void {
+    const size = Math.ceil(BALL_R * 3.4 * this.pxScale);
+    const c = document.createElement('canvas');
+    c.width = size;
+    c.height = size;
+    const g = c.getContext('2d')!;
+    const r = size / 2;
+    const grad = g.createRadialGradient(r, r, r * 0.25, r, r, r);
+    grad.addColorStop(0, 'rgba(0,0,0,0.62)');
+    grad.addColorStop(0.55, 'rgba(0,0,0,0.38)');
+    grad.addColorStop(1, 'rgba(0,0,0,0)');
+    g.fillStyle = grad;
+    g.fillRect(0, 0, size, size);
+    this.shadowSprite = c;
+  }
+
+  render(s: RenderState): void {
+    const ctx = this.ctx;
+    const dpr = this.dpr;
+    const px = this.pxScale;
+    if (this.cssW === 0) return;
+
+    ctx.setTransform(1, 0, 0, 1, 0, 0);
+    ctx.clearRect(0, 0, this.canvas.width, this.canvas.height);
+
+    // 테이블 드롭 섀도 + 정적 레이어
+    const tx = this.offX * dpr;
+    const ty = this.offY * dpr;
+    const tw = VIEW_W * px;
+    const th = VIEW_H * px;
+    ctx.save();
+    ctx.shadowColor = 'rgba(0,0,0,0.6)';
+    ctx.shadowBlur = 36 * dpr;
+    ctx.shadowOffsetY = 14 * dpr;
+    ctx.fillStyle = '#000';
+    ctx.translate(tx, ty);
+    ctx.scale(px, px);
+    roundRect(ctx, 0, 0, VIEW_W, VIEW_H, FRAME_RADIUS);
+    ctx.fill();
+    ctx.restore();
+    ctx.drawImage(this.layer.canvas, tx, ty, tw, th);
+
+    // 월드 좌표계
+    ctx.setTransform(
+      px,
+      0,
+      0,
+      px,
+      (this.offX + FRAME_MARGIN * this.scale) * dpr,
+      (this.offY + FRAME_MARGIN * this.scale) * dpr,
+    );
+
+    this.drawBallShadows(s);
+    if (s.guide && s.guideAlpha > 0.01) this.drawGuide(s);
+    this.drawBalls(s);
+    if (s.placing) this.drawPlacing(s);
+    if (s.cue && s.cue.alpha > 0.01) this.drawCue(s.cue);
+  }
+
+  /** 볼 인 핸드: 큐볼 주변의 점선 링 (놓을 수 있으면 초록, 아니면 빨강) */
+  private drawPlacing(s: RenderState): void {
+    const p = s.placing!;
+    const ctx = this.ctx;
+    const pulse = 0.5 + 0.5 * Math.sin(s.clock * 6);
+    ctx.save();
+    ctx.lineWidth = 2;
+    ctx.setLineDash([5, 5]);
+    ctx.lineDashOffset = -s.clock * 18;
+    ctx.strokeStyle = p.valid
+      ? `rgba(110,255,170,${0.65 + pulse * 0.3})`
+      : `rgba(255,90,90,${0.65 + pulse * 0.3})`;
+    ctx.beginPath();
+    ctx.arc(p.x, p.y, BALL_R + 5 + pulse * 1.5, 0, Math.PI * 2);
+    ctx.stroke();
+    ctx.restore();
+  }
+
+  // --------------------------------------------------------------- balls
+  private drawBallShadows(s: RenderState): void {
+    const ctx = this.ctx;
+    const sh = this.shadowSprite;
+    if (!sh) return;
+    const size = sh.width / this.pxScale;
+    for (const b of s.balls) {
+      let alpha = 1;
+      let scale = 1;
+      let x = b.x;
+      let y = b.y;
+      if (!b.active) {
+        const t = (s.physicsTime - b.pocketedAt) / POCKET_FALL_TIME;
+        if (t >= 1) continue;
+        alpha = 1 - t;
+        scale = 1 - 0.4 * t;
+        const p = this.table.pockets[b.pocketIndex];
+        const k = easeInQuad(clamp(t, 0, 1)) * 0.85;
+        x += (p.x - b.x) * k;
+        y += (p.y - b.y) * k;
+      }
+      ctx.globalAlpha = alpha;
+      const w = size * scale;
+      ctx.drawImage(sh, x + 2.2 - w / 2, y + 3.4 - w / 2, w, w);
+    }
+    ctx.globalAlpha = 1;
+  }
+
+  private drawBalls(s: RenderState): void {
+    const ctx = this.ctx;
+    const px = this.pxScale;
+
+    // 포켓에 떨어지는 공은 아래에, 정상 공은 위에
+    const falling: Ball[] = [];
+    const active: Ball[] = [];
+    for (const b of s.balls) {
+      if (b.active) active.push(b);
+      else if (s.physicsTime - b.pocketedAt < POCKET_FALL_TIME) falling.push(b);
+    }
+
+    for (const b of falling) {
+      const t = clamp((s.physicsTime - b.pocketedAt) / POCKET_FALL_TIME, 0, 1);
+      const p = this.table.pockets[b.pocketIndex];
+      const k = easeInQuad(t) * 0.85;
+      const x = b.x + (p.x - b.x) * k;
+      const y = b.y + (p.y - b.y) * k;
+      const sc = 1 - 0.42 * t;
+      const sprite = this.sprites.get(b);
+      const w = (sprite.width / px) * sc;
+      ctx.globalAlpha = 1 - t * t * 0.95;
+      ctx.drawImage(sprite, x - w / 2, y - w / 2, w, w);
+      // 빨려 들어가며 어두워지는 효과
+      ctx.globalAlpha = t * 0.85;
+      ctx.fillStyle = '#000';
+      ctx.beginPath();
+      ctx.arc(x, y, (BALL_R * sc) * 0.98, 0, Math.PI * 2);
+      ctx.fill();
+    }
+    ctx.globalAlpha = 1;
+
+    for (const b of active) {
+      const sprite = this.sprites.get(b);
+      const w = sprite.width / px;
+      ctx.drawImage(sprite, b.x - w / 2, b.y - w / 2, w, w);
+    }
+  }
+
+  // --------------------------------------------------------------- guide
+  private drawGuide(s: RenderState): void {
+    const g = s.guide!;
+    const ctx = this.ctx;
+    ctx.save();
+    ctx.globalAlpha = s.guideAlpha;
+    ctx.lineCap = 'round';
+
+    // 큐볼 진행 방향 점선 (마칭 앤츠)
+    ctx.setLineDash([7, 9]);
+    ctx.lineDashOffset = -s.clock * 24;
+    ctx.strokeStyle = 'rgba(255,255,255,0.78)';
+    ctx.lineWidth = 1.7;
+    ctx.beginPath();
+    ctx.moveTo(g.startX, g.startY);
+    ctx.lineTo(g.endX, g.endY);
+    ctx.stroke();
+    ctx.setLineDash([]);
+
+    if (g.hit === 'ball' && g.target) {
+      // 고스트 볼
+      ctx.fillStyle = 'rgba(255,255,255,0.10)';
+      ctx.strokeStyle = 'rgba(255,255,255,0.95)';
+      ctx.lineWidth = 1.8;
+      ctx.beginPath();
+      ctx.arc(g.endX, g.endY, BALL_R - 0.6, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.stroke();
+
+      // 목적구 하이라이트 링
+      ctx.strokeStyle = 'rgba(255,236,160,0.55)';
+      ctx.lineWidth = 1.4;
+      ctx.beginPath();
+      ctx.arc(g.target.x, g.target.y, BALL_R + 2.6, 0, Math.PI * 2);
+      ctx.stroke();
+
+      // 목적구 예상 방향선 (짧은 실선 + 끝점)
+      const ex = g.target.x + g.targetLineX;
+      const ey = g.target.y + g.targetLineY;
+      ctx.strokeStyle = 'rgba(255,230,140,0.95)';
+      ctx.lineWidth = 2.4;
+      ctx.beginPath();
+      ctx.moveTo(g.target.x, g.target.y);
+      ctx.lineTo(ex, ey);
+      ctx.stroke();
+      ctx.fillStyle = 'rgba(255,230,140,0.95)';
+      ctx.beginPath();
+      ctx.arc(ex, ey, 2.8, 0, Math.PI * 2);
+      ctx.fill();
+
+      // 큐볼 꺾임 방향선
+      if (g.cueLineX !== 0 || g.cueLineY !== 0) {
+        ctx.setLineDash([4, 6]);
+        ctx.strokeStyle = 'rgba(255,255,255,0.6)';
+        ctx.lineWidth = 1.5;
+        ctx.beginPath();
+        ctx.moveTo(g.endX, g.endY);
+        ctx.lineTo(g.endX + g.cueLineX, g.endY + g.cueLineY);
+        ctx.stroke();
+        ctx.setLineDash([]);
+      }
+    } else if (g.hit === 'cushion') {
+      ctx.strokeStyle = 'rgba(255,255,255,0.45)';
+      ctx.lineWidth = 1.5;
+      ctx.beginPath();
+      ctx.arc(g.endX, g.endY, BALL_R - 0.6, 0, Math.PI * 2);
+      ctx.stroke();
+      ctx.setLineDash([4, 7]);
+      ctx.strokeStyle = 'rgba(255,255,255,0.35)';
+      ctx.beginPath();
+      ctx.moveTo(g.endX, g.endY);
+      ctx.lineTo(g.endX + g.bounceX * 110, g.endY + g.bounceY * 110);
+      ctx.stroke();
+      ctx.setLineDash([]);
+    } else if (g.hit === 'pocket') {
+      ctx.strokeStyle = 'rgba(255,255,255,0.35)';
+      ctx.lineWidth = 1.5;
+      ctx.beginPath();
+      ctx.arc(g.endX, g.endY, BALL_R - 0.6, 0, Math.PI * 2);
+      ctx.stroke();
+    }
+    ctx.restore();
+  }
+
+  // ----------------------------------------------------------------- cue
+  private drawCue(cue: CueState): void {
+    const ctx = this.ctx;
+    const px = this.pxScale;
+    const g = cue.gap;
+    const L = CUE_LENGTH;
+
+    ctx.save();
+    ctx.globalAlpha = cue.alpha;
+    ctx.translate(cue.x, cue.y);
+    ctx.rotate(cue.angle + Math.PI);
+
+    const wTip = 5.2;
+    const wJoint = 8.6;
+    const wButt = 13.5;
+    const xFerrule = g + 4;
+    const xShaft = g + 20;
+    const xJoint = g + L * 0.6;
+    const xEnd = g + L;
+
+    // 전체 실루엣 + 그림자
+    ctx.save();
+    ctx.shadowColor = 'rgba(0,0,0,0.45)';
+    ctx.shadowBlur = 7 * px;
+    ctx.shadowOffsetX = 5 * px;
+    ctx.shadowOffsetY = 8 * px;
+    ctx.fillStyle = '#c9a063';
+    this.taperPath(g, xEnd, wTip, wButt);
+    ctx.fill();
+    ctx.restore();
+
+    // 샤프트 (메이플)
+    this.paintTaper(g, xJoint, wTip, wJoint, ['#ecd3a0', '#d2a967']);
+    // 팁(초크) / 페룰
+    this.paintTaper(g, xFerrule, wTip, wTip + 0.2, ['#5b90c8', '#3a6ea6']);
+    this.paintTaper(xFerrule, xShaft, wTip + 0.2, wTip + 0.6, ['#f7f4ec', '#d9d4c4']);
+    // 조인트 링
+    this.paintTaper(xJoint - 1.5, xJoint + 2.5, wJoint, wJoint + 0.3, ['#e8c76a', '#a8802b']);
+    // 버트 (다크 우드)
+    this.paintTaper(xJoint + 2.5, xEnd, wJoint + 0.3, wButt, ['#3a251a', '#1c110b']);
+    // 버트 장식 띠
+    for (const f of [0.18, 0.2, 0.62]) {
+      const x = xJoint + (xEnd - xJoint) * f;
+      const w = wJoint + (wButt - wJoint) * f;
+      this.paintTaper(x, x + 2, w, w, ['#d9b25c', '#a07b2b']);
+    }
+    // 버트 끝 캡
+    this.paintTaper(xEnd - 5, xEnd, wButt, wButt, ['#0d0806', '#0d0806']);
+    ctx.restore();
+  }
+
+  private taperPath(x0: number, x1: number, w0: number, w1: number): void {
+    const ctx = this.ctx;
+    ctx.beginPath();
+    ctx.moveTo(x0, -w0 / 2);
+    ctx.lineTo(x1, -w1 / 2);
+    ctx.lineTo(x1, w1 / 2);
+    ctx.lineTo(x0, w0 / 2);
+    ctx.closePath();
+  }
+
+  /** 길이 방향 색 그라데이션 + 단면 원통 음영으로 테이퍼 조각을 칠한다 */
+  private paintTaper(
+    x0: number,
+    x1: number,
+    w0: number,
+    w1: number,
+    colors: [string, string],
+  ): void {
+    const ctx = this.ctx;
+    const gx = ctx.createLinearGradient(x0, 0, x1, 0);
+    gx.addColorStop(0, colors[0]);
+    gx.addColorStop(1, colors[1]);
+    ctx.fillStyle = gx;
+    this.taperPath(x0, x1, w0, w1);
+    ctx.fill();
+
+    const wMax = Math.max(w0, w1);
+    const gy = ctx.createLinearGradient(0, -wMax / 2, 0, wMax / 2);
+    gy.addColorStop(0, 'rgba(255,255,255,0.38)');
+    gy.addColorStop(0.35, 'rgba(255,255,255,0.05)');
+    gy.addColorStop(0.7, 'rgba(0,0,0,0.12)');
+    gy.addColorStop(1, 'rgba(0,0,0,0.5)');
+    ctx.fillStyle = gy;
+    this.taperPath(x0, x1, w0, w1);
+    ctx.fill();
+  }
+}
