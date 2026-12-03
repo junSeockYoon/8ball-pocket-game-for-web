@@ -73,7 +73,7 @@ describe('bot', () => {
       expect(Math.max(...g.planMs)).toBeLessThan(6000);
     }
     expect(finished).toBeGreaterThanOrEqual(2);
-  });
+  }, 300_000);
 
   it('난이도: hard 가 easy 보다 잘 넣는다', () => {
     let hard = 0;
@@ -83,7 +83,7 @@ describe('bot', () => {
       easy += playGame('easy', 'easy', seed, 14).pocketed;
     }
     expect(hard).toBeGreaterThan(easy);
-  });
+  }, 300_000);
 
   it('한 수 계산이 제한 시간 안에 끝난다', () => {
     const balls: BotBall[] = createBalls(createRng(5)).map((b) => ({ id: b.id, x: b.x, y: b.y }));

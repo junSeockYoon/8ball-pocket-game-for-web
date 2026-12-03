@@ -786,7 +786,17 @@ export class GameEngine {
 
     let guide: GuideResult | null = null;
     if (cue.active && this.guideAlpha > 0.01) {
-      guide = computeGuide(this.table, this.balls, cue, this.aimAngle);
+      // 어려움은 스핀 궤도를 보여주지 않는다. 2인 대전과 쉬움·보통만 미리보기를 본다.
+      const previewSpin = this.config.mode !== 'bot' || this.config.difficulty !== 'hard';
+      const previewSpeed = powerToSpeed(this.power >= SHOT.MIN_POWER ? this.power : 0.45);
+      guide = computeGuide(
+        this.table,
+        this.balls,
+        cue,
+        this.aimAngle,
+        previewSpin ? this.spin : NO_SPIN,
+        previewSpeed,
+      );
     }
     const zoom = this.touchMode && this.zoomed;
     const focus = this.frozenFocus ?? {

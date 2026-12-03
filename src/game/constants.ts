@@ -66,8 +66,15 @@ export const PHYSICS = {
   SLIP_EPS: 6,
   /** 사이드 스핀(수직축 회전)이 천 마찰로 줄어드는 비율 (rad/s²) */
   SPIN_DECAY: 22,
-  /** 쿠션 접촉점 마찰계수 / 접선 속도 반영 비율(쿠션 고무의 순응성) */
+  /**
+   * 사이드 스핀이 진행 방향을 휘게 하는 정도.
+   * dθ/dt = -SWERVE · wz (오른쪽 타점은 진행 방향의 오른쪽으로 휜다).
+   */
+  SWERVE: 0.011,
+  /** 쿠션 접선 마찰 (스핀이 없을 때의 기존 감쇠) */
   CUSHION_FRICTION: 0.16,
+  /** 사이드 스핀이 쿠션을 미끄러질 때 쓰는 더 큰 마찰. 반사각을 분명히 꺾는다 */
+  CUSHION_SPIN_FRICTION: 0.6,
   CUSHION_SLIP_K: 0.2,
   /** 공-공 마찰계수 (스로우와 스핀 전달) */
   BALL_FRICTION: 0.04,
@@ -95,7 +102,7 @@ export const SPIN = {
   /** top = -1 (최대 드로우) 일 때 구름 회전 대비 배율 감소량 (역회전) */
   DRAW: 3.6,
   /** side = ±1 일 때 사이드 스핀 크기 (v/R 배수) */
-  SIDE: 1.0,
+  SIDE: 1.7,
 } as const;
 
 export const SHOT = {

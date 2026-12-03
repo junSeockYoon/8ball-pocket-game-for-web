@@ -1,5 +1,44 @@
 import { Ball } from './Ball';
 import { BALL_R, PHYSICS } from './constants';
+
+/**
+ * 쿠션 반사 + 사이드 스핀에 의한 접선 마찰.
+ * 물리 엔진과 조준선이 같은 각도로 튕기도록 한곳에서 계산한다.
+ */
+export function deflectCushion(
+  vx: number,
+  vy: number,
+  wz: number,
+  nx: number,
+  ny: number,
+  e: number,
+): { vx: number; vy: number; wz: number } {
+  const vn = vx * nx + vy * ny;
+  if (vn >= 0) return { vx, vy, wz };
+  const impact = -vn;
+  vx -= (1 + e) * vn * nx;
+  vy -= (1 + e) * vn * ny;
+
+  const tx = -ny;
+  const ty = nx;
+  const vt = vx * tx + vy * ty;
+  const slip = PHYSICS.CUSHION_SLIP_K * vt - BALL_R * wz;
+  if (Math.abs(slip) > 1e-6) {
+    const sgn = slip > 0 ? 1 : -1;
+    const jn = (1 + e) * impact;
+    // 스핀이 미끄럼의 대부분이면 마찰을 키워 반사각이 더 꺾이게 한다.
+    // 스핀이 없으면 예전과 같은 마찰이라 기존 샷 감각은 유지된다.
+    const spinShare = Math.min(1, Math.abs(BALL_R * wz) / Math.abs(slip));
+    const mu =
+      PHYSICS.CUSHION_FRICTION +
+      (PHYSICS.CUSHION_SPIN_FRICTION - PHYSICS.CUSHION_FRICTION) * spinShare;
+    const jt = Math.min(mu * jn, Math.abs(slip) / (PHYSICS.CUSHION_SLIP_K + 2.5));
+    vx -= tx * sgn * jt;
+    vy -= ty * sgn * jt;
+    wz += (2.5 * sgn * jt) / BALL_R;
+  }
+  return { vx, vy, wz };
+}
 import { clamp } from './math';
 import { Pocket, Table } from './Table';
 
@@ -158,6 +197,20 @@ export class PhysicsEngine {
       return;
     }
 
+    // 사이드 스핀: 천이 공을 옆으로 밀어 경로가 호를 그린다
+    if (b.wz !== 0 && sp > PHYSICS.STOP_SPEED) {
+      const dth = -PHYSICS.SWERVE * b.wz * h;
+      const c = Math.cos(dth);
+      const sn = Math.sin(dth);
+      const vx = b.vx;
+      b.vx = c * vx - sn * b.vy;
+      b.vy = sn * vx + c * b.vy;
+      if (us <= PHYSICS.SLIP_EPS) {
+        b.wy = b.vx / R;
+        b.wx = -b.vy / R;
+      }
+    }
+
     const dx = b.vx * h;
     const dy = b.vy * h;
     b.x += dx;
@@ -300,26 +353,10 @@ export class PhysicsEngine {
             baseE - impact / PHYSICS.RAIL_RESTITUTION_SPEED_FALLOFF,
           )
         : baseE;
-      ball.vx -= (1 + e) * vn * nx;
-      ball.vy -= (1 + e) * vn * ny;
-
-      // 접촉점 마찰: 사이드 스핀이 있으면 쿠션에서 튕기는 각도가 바뀐다
-      const tx = -ny;
-      const ty = nx;
-      const vt = ball.vx * tx + ball.vy * ty;
-      const R = ball.radius;
-      const slip = PHYSICS.CUSHION_SLIP_K * vt - R * ball.wz;
-      if (Math.abs(slip) > 1e-6) {
-        const sgn = slip > 0 ? 1 : -1;
-        const jn = (1 + e) * impact;
-        const jt = Math.min(
-          PHYSICS.CUSHION_FRICTION * jn,
-          Math.abs(slip) / (PHYSICS.CUSHION_SLIP_K + 2.5),
-        );
-        ball.vx -= tx * sgn * jt;
-        ball.vy -= ty * sgn * jt;
-        ball.wz += (2.5 * sgn * jt) / R;
-      }
+      const def = deflectCushion(ball.vx, ball.vy, ball.wz, nx, ny, e);
+      ball.vx = def.vx;
+      ball.vy = def.vy;
+      ball.wz = def.wz;
 
       // 접촉 시점부터 반사 후 속도로 진행했다고 보고 위치 재구성 (= 침투 깊이 * (1+e))
       const push = pen * (1 + e);

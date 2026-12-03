@@ -4,6 +4,7 @@ import { BALL_R, FOOT_SPOT, HEAD_SPOT, PHYSICS, TABLE_H, TABLE_W } from './const
 import { createRng } from './math';
 import { PhysicsEngine } from './PhysicsEngine';
 import { createBalls } from './Rack';
+import { computeGuide } from './Guide';
 import { applyShotSpin, NO_SPIN, type Spin } from './shot';
 import { Table } from './Table';
 
@@ -192,6 +193,32 @@ describe('PhysicsEngine', () => {
       const ux = cue.vx - BALL_R * cue.wy;
       const uy = cue.vy + BALL_R * cue.wx;
       expect(Math.hypot(ux, uy)).toBeLessThan(1e-6);
+    });
+
+    it('사이드 스핀은 맞기 전부터 경로를 휘게 한다', () => {
+      const run = (side: number) => {
+        const cue = new Ball(0, 150, 250);
+        const engine = new PhysicsEngine(table, [cue]);
+        applyShotSpin(cue, 0, 800, { side, top: 0 });
+        for (let i = 0; i < 120 && cue.x < 620; i++) engine.step(FRAME);
+        return cue.y - 250;
+      };
+      const right = run(1);
+      const left = run(-1);
+      // 오른쪽 타점은 진행 방향의 오른쪽(화면 아래)으로 수십 유닛은 휘어야 한다
+      expect(right).toBeGreaterThan(25);
+      expect(left).toBeLessThan(-25);
+      expect(Math.abs(right + left)).toBeLessThan(8);
+    });
+
+    it('조준선이 사이드 스핀의 휘는 궤도를 따라간다', () => {
+      const cue = new Ball(0, 150, 250);
+      const g = computeGuide(table, [cue], cue, 0, { side: 1, top: 0 }, 800);
+      expect(g.path.length).toBeGreaterThan(6);
+      const mid = g.path[Math.floor(g.path.length / 3)];
+      expect(mid.y).toBeGreaterThan(cue.y + 4);
+      const straight = computeGuide(table, [cue], cue, 0, NO_SPIN, 800);
+      expect(straight.path).toHaveLength(2);
     });
 
     it('사이드 스핀은 쿠션에서 반사 방향을 비튼다 (좌/우 대칭)', () => {

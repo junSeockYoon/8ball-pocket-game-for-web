@@ -339,8 +339,8 @@ export class Renderer {
     ctx.strokeStyle = 'rgba(255,255,255,0.78)';
     ctx.lineWidth = 1.7;
     ctx.beginPath();
-    ctx.moveTo(g.startX, g.startY);
-    ctx.lineTo(g.endX, g.endY);
+    ctx.moveTo(g.path[0].x, g.path[0].y);
+    for (let i = 1; i < g.path.length; i++) ctx.lineTo(g.path[i].x, g.path[i].y);
     ctx.stroke();
     ctx.setLineDash([]);
 
@@ -392,13 +392,17 @@ export class Renderer {
       ctx.beginPath();
       ctx.arc(g.endX, g.endY, BALL_R - 0.6, 0, Math.PI * 2);
       ctx.stroke();
-      ctx.setLineDash([4, 7]);
-      ctx.strokeStyle = 'rgba(255,255,255,0.35)';
-      ctx.beginPath();
-      ctx.moveTo(g.endX, g.endY);
-      ctx.lineTo(g.endX + g.bounceX * 110, g.endY + g.bounceY * 110);
-      ctx.stroke();
-      ctx.setLineDash([]);
+      if (g.bouncePath.length > 1) {
+        ctx.setLineDash([4, 7]);
+        ctx.strokeStyle = 'rgba(255,255,255,0.35)';
+        ctx.beginPath();
+        ctx.moveTo(g.bouncePath[0].x, g.bouncePath[0].y);
+        for (let i = 1; i < g.bouncePath.length; i++) {
+          ctx.lineTo(g.bouncePath[i].x, g.bouncePath[i].y);
+        }
+        ctx.stroke();
+        ctx.setLineDash([]);
+      }
     } else if (g.hit === 'pocket') {
       ctx.strokeStyle = 'rgba(255,255,255,0.35)';
       ctx.lineWidth = 1.5;

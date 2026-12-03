@@ -53,7 +53,7 @@ const DIFFICULTY: Record<Difficulty, DifficultyParams> = {
     spotPool: 3,
     positional: 0.6,
     spinTops: [-0.45, 0.45],
-    spinTopShots: 2,
+    spinTopShots: 1,
     budgetMs: 1800,
   },
   hard: {
@@ -65,8 +65,8 @@ const DIFFICULTY: Record<Difficulty, DifficultyParams> = {
     spots: 3,
     spotPool: 1,
     positional: 1,
-    spinTops: [-0.6, 0.6, -0.3, 0.3],
-    spinTopShots: 3,
+    spinTops: [-0.6, 0.6],
+    spinTopShots: 2,
     budgetMs: 3200,
   },
 };
