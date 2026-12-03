@@ -12,6 +12,7 @@ interface Sprite {
   canvas: HTMLCanvasElement;
   ctx: CanvasRenderingContext2D;
   img: ImageData;
+  /** orientVersion * 2 + (rotated ? 1 : 0) */
   version: number;
 }
 
@@ -95,7 +96,11 @@ export class BallSpriteRenderer {
     }
   }
 
-  get(ball: Ball): HTMLCanvasElement {
+  /**
+   * rotated = true 이면 화면이 테이블을 90° 돌려 그리는 중이므로
+   * 공의 회전행렬도 같은 만큼 돌려서(화면 좌표계 기준) 스프라이트를 만든다.
+   */
+  get(ball: Ball, rotated = false): HTMLCanvasElement {
     let sp = this.sprites.get(ball.id);
     if (!sp) {
       const canvas = document.createElement('canvas');
@@ -105,9 +110,10 @@ export class BallSpriteRenderer {
       sp = { canvas, ctx, img: ctx.createImageData(this.size, this.size), version: -1 };
       this.sprites.set(ball.id, sp);
     }
-    if (sp.version !== ball.orientVersion) {
-      this.shadeBall(ball, sp);
-      sp.version = ball.orientVersion;
+    const key = ball.orientVersion * 2 + (rotated ? 1 : 0);
+    if (sp.version !== key) {
+      this.shadeBall(ball, sp, rotated);
+      sp.version = key;
     }
     return sp.canvas;
   }
@@ -156,12 +162,13 @@ export class BallSpriteRenderer {
     return a * (1 - ty) + b * ty;
   }
 
-  private shadeBall(ball: Ball, sp: Sprite): void {
+  private shadeBall(ball: Ball, sp: Sprite, rotated: boolean): void {
     const S = this.size;
     const out = sp.img.data;
     const m = ball.orient;
-    const m0 = m[0], m1 = m[1], m2 = m[2];
-    const m3 = m[3], m4 = m[4], m5 = m[5];
+    // 화면 90° 회전: 화면 = (월드y, -월드x, z) → 행렬의 0,1행을 교체
+    const m0 = rotated ? m[3] : m[0], m1 = rotated ? m[4] : m[1], m2 = rotated ? m[5] : m[2];
+    const m3 = rotated ? -m[0] : m[3], m4 = rotated ? -m[1] : m[4], m5 = rotated ? -m[2] : m[5];
     const m6 = m[6], m7 = m[7], m8 = m[8];
 
     const [cr, cg, cb] = hexToRgb(ballColor(ball.id));

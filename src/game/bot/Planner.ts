@@ -1,7 +1,7 @@
 import { BALL_R, SHOT, TABLE_H, TABLE_W, FOOT_SPOT } from '../constants';
 import { clamp, createRng, TAU } from '../math';
 import { ballsOfGroup, Group, PlayerIndex, resolveShot, RulesState } from '../Rules';
-import { speedToPower } from '../shot';
+import { NO_SPIN, speedToPower, type Spin } from '../shot';
 import { Pocket, Table } from '../Table';
 import { simulateShot } from './Simulator';
 import type { BotBall, BotInput, BotPlan, Difficulty } from './types';
@@ -23,6 +23,9 @@ interface DifficultyParams {
   spotPool: number;
   /** 샷 이후의 큐볼 위치(포지션 플레이)와 수비를 고려하는 정도 */
   positional: number;
+  /** 포지션 플레이용으로 재평가할 타점(top) 후보와 대상 샷 수 */
+  spinTops: number[];
+  spinTopShots: number;
   budgetMs: number;
 }
 
@@ -36,6 +39,8 @@ const DIFFICULTY: Record<Difficulty, DifficultyParams> = {
     spots: 1,
     spotPool: 5,
     positional: 0,
+    spinTops: [],
+    spinTopShots: 0,
     budgetMs: 800,
   },
   normal: {
@@ -47,6 +52,8 @@ const DIFFICULTY: Record<Difficulty, DifficultyParams> = {
     spots: 2,
     spotPool: 3,
     positional: 0.6,
+    spinTops: [-0.45, 0.45],
+    spinTopShots: 2,
     budgetMs: 1800,
   },
   hard: {
@@ -58,6 +65,8 @@ const DIFFICULTY: Record<Difficulty, DifficultyParams> = {
     spots: 3,
     spotPool: 1,
     positional: 1,
+    spinTops: [-0.6, 0.6, -0.3, 0.3],
+    spinTopShots: 3,
     budgetMs: 3200,
   },
 };
@@ -73,6 +82,7 @@ interface Ctx {
 interface Choice {
   angle: number;
   speed: number;
+  spin: Spin;
   score: number;
 }
 
@@ -206,9 +216,10 @@ function evaluate(
   ids: readonly number[],
   angle: number,
   speed: number,
+  spin: Spin = NO_SPIN,
 ): number {
   ctx.evaluated++;
-  const sim = simulateShot(table, all, angle, speed);
+  const sim = simulateShot(table, all, angle, speed, spin);
   const ev = resolveShot(ctx.rules, sim.report, ids);
 
   if (ev.winner !== null) return ev.winner === ctx.me ? 100000 : -100000;
@@ -288,9 +299,26 @@ function bestShot(
   const scored: Choice[] = [];
   for (const s of queue) {
     if (scored.length > 0 && performance.now() > deadline) break;
-    scored.push({ angle: s.angle, speed: s.speed, score: evaluate(ctx, all, ids, s.angle, s.speed) });
+    scored.push({
+      angle: s.angle,
+      speed: s.speed,
+      spin: NO_SPIN,
+      score: evaluate(ctx, all, ids, s.angle, s.speed),
+    });
   }
   if (scored.length === 0) return null;
+  scored.sort((a, b) => b.score - a.score);
+
+  // 상위 샷들은 팔로우/드로우를 달리해 큐볼 위치(포지션)를 개선할 수 있는지 재평가
+  const top = scored.slice(0, ctx.d.spinTopShots);
+  for (const base of top) {
+    for (const t of ctx.d.spinTops) {
+      if (performance.now() > deadline) break;
+      const spin = { side: 0, top: t };
+      const score = evaluate(ctx, all, ids, base.angle, base.speed, spin);
+      if (score > scored[0].score + 1) scored.unshift({ ...base, spin, score });
+    }
+  }
   scored.sort((a, b) => b.score - a.score);
 
   if (scored.length > 1 && ctx.rng() < ctx.d.mistake) {
@@ -329,7 +357,15 @@ function finalize(
     SHOT.MIN_SPEED,
     SHOT.MAX_SPEED,
   );
-  return { angle, speed, power: speedToPower(speed), placement, score: choice.score, evaluated };
+  return {
+    angle,
+    speed,
+    power: speedToPower(speed),
+    spin: choice.spin,
+    placement,
+    score: choice.score,
+    evaluated,
+  };
 }
 
 function planBreak(ctx: Ctx, cue: BotBall, objects: readonly BotBall[]): BotPlan {
@@ -348,10 +384,10 @@ function planBreak(ctx: Ctx, cue: BotBall, objects: readonly BotBall[]): BotPlan
       }
     }
   }
-  let best: Choice = { angle: base, speed: SHOT.MAX_SPEED * 0.9, score: -Infinity };
+  let best: Choice = { angle: base, speed: SHOT.MAX_SPEED * 0.9, spin: NO_SPIN, score: -Infinity };
   for (const v of variants) {
     const score = evaluate(ctx, all, ids, v.angle, v.speed);
-    if (score > best.score) best = { ...v, score };
+    if (score > best.score) best = { ...v, spin: NO_SPIN, score };
   }
   return finalize(ctx, best, null, ctx.evaluated);
 }
@@ -359,7 +395,7 @@ function planBreak(ctx: Ctx, cue: BotBall, objects: readonly BotBall[]): BotPlan
 function fallbackPlan(ctx: Ctx, from: { x: number; y: number }, objects: readonly BotBall[]): BotPlan {
   const t = objects[0] ?? { x: FOOT_SPOT.x, y: FOOT_SPOT.y };
   const angle = Math.atan2(t.y - from.y, t.x - from.x);
-  return finalize(ctx, { angle, speed: 700, score: -Infinity }, null, ctx.evaluated);
+  return finalize(ctx, { angle, speed: 700, spin: NO_SPIN, score: -Infinity }, null, ctx.evaluated);
 }
 
 /**

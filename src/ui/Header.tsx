@@ -21,6 +21,13 @@ const STATUS: Record<GamePhase, { text: string; tone: string }> = {
   gameover: { text: '게임 종료', tone: 'bg-slate-400' },
 };
 
+/** 좁은 화면에서 쓰는 짧은 상태 문구 */
+const SHORT_STATUS: Record<string, string> = {
+  '파워 조절 중': '파워 조절',
+  '공이 구르는 중…': '구르는 중',
+  'BOT 생각 중…': 'BOT 생각',
+};
+
 const DIFF_LABEL = { easy: '쉬움', normal: '보통', hard: '어려움' } as const;
 
 export function Header({ phase, botTurn, config, shots, muted, compact, onMenu, onToggleMute }: Props) {
@@ -28,6 +35,7 @@ export function Header({ phase, botTurn, config, shots, muted, compact, onMenu, 
     botTurn && (phase === 'aiming' || phase === 'placing')
       ? { text: 'BOT 생각 중…', tone: 'bg-fuchsia-400' }
       : STATUS[phase];
+  const statusText = compact ? (SHORT_STATUS[st.text] ?? st.text) : st.text;
   const modeLabel =
     config.mode === 'bot' ? `VS BOT · ${DIFF_LABEL[config.difficulty]}` : '2인 대전';
 
@@ -54,7 +62,7 @@ export function Header({ phase, botTurn, config, shots, muted, compact, onMenu, 
         }`}
       >
         <span className={`h-2.5 w-2.5 rounded-full ${st.tone} shadow-[0_0_10px_currentColor]`} />
-        <span className="font-semibold">{st.text}</span>
+        <span className="font-semibold">{statusText}</span>
         <span className="mx-1 h-4 w-px bg-white/15" />
         <span className="text-slate-400">샷</span>
         <span className="font-bold tabular-nums">{shots}</span>

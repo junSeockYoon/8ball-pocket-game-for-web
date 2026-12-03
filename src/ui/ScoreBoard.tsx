@@ -4,17 +4,23 @@ import { BallIcon } from './BallIcon';
 interface Props {
   state: GameSnapshot;
   compact: boolean;
+  /** 카드를 세로로 쌓는다 (가로 모드 옆 패널용) */
+  stacked?: boolean;
 }
 
 const GROUP_LABEL: Record<Group, string> = { solids: '솔리드 1–7', stripes: '스트라이프 9–15' };
 
 /** 두 플레이어의 이름 · 그룹 · 남은 공 · 차례 표시 */
-export function ScoreBoard({ state, compact }: Props) {
+export function ScoreBoard({ state, compact, stacked = false }: Props) {
   const { rules, playerNames, pocketed, phase, botTurn } = state;
   const live = phase !== 'menu';
 
   return (
-    <div className={`flex items-stretch justify-center ${compact ? 'gap-1.5 px-2 pb-0.5' : 'flex-wrap gap-2 px-4 pb-1 sm:gap-3'}`}>
+    <div
+      className={`flex items-stretch justify-center ${
+        stacked ? 'flex-col gap-1' : compact ? 'gap-1.5 px-2 pb-0.5' : 'flex-wrap gap-2 px-4 pb-1 sm:gap-3'
+      }`}
+    >
       {[0, 1].map((i) => (
         <PlayerCard
           key={i}

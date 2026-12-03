@@ -44,6 +44,8 @@ export interface GameSnapshot {
   placeValid: boolean;
   /** 터치에서 테이블을 확대해서 보고 있는가 */
   zoomed: boolean;
+  /** 큐볼 타점 (side: 좌/우, top: 위/아래, 단위 원 안) */
+  spin: { side: number; top: number };
 }
 
 /** 한 번의 샷에서 발생한 사건 기록 — 룰 판정의 입력 */

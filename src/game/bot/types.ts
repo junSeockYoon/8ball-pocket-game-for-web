@@ -29,6 +29,8 @@ export interface BotPlan {
   speed: number;
   /** 0..1 (GameEngine 의 파워) */
   power: number;
+  /** 큐볼 타점 (포지션 플레이용 팔로우/드로우) */
+  spin: { side: number; top: number };
   /** 볼 인 핸드일 때 큐볼을 놓을 위치 */
   placement: { x: number; y: number } | null;
   /** 디버그: 선택한 샷의 평가 점수 / 시뮬레이션 횟수 */

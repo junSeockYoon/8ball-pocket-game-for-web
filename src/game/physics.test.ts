@@ -4,6 +4,7 @@ import { BALL_R, FOOT_SPOT, HEAD_SPOT, PHYSICS, TABLE_H, TABLE_W } from './const
 import { createRng } from './math';
 import { PhysicsEngine } from './PhysicsEngine';
 import { createBalls } from './Rack';
+import { applyShotSpin, NO_SPIN, type Spin } from './shot';
 import { Table } from './Table';
 
 const FRAME = 1 / 60;
@@ -17,8 +18,7 @@ function simulate(engine: PhysicsEngine, seconds: number, onFrame?: () => void):
 }
 
 function launch(ball: Ball, angle: number, speed: number): void {
-  ball.vx = Math.cos(angle) * speed;
-  ball.vy = Math.sin(angle) * speed;
+  applyShotSpin(ball, angle, speed, NO_SPIN);
 }
 
 describe('PhysicsEngine', () => {
@@ -43,9 +43,10 @@ describe('PhysicsEngine', () => {
       launch(cue, 0.25 + a * 0.071, 2500);
       let escaped = false;
       simulate(engine, 12, () => {
-        if (cue.active && (cue.x < -1 || cue.x > TABLE_W + 1 || cue.y < -1 || cue.y > TABLE_H + 1)) {
-          escaped = true;
-        }
+        const out = cue.x < -1 || cue.x > TABLE_W + 1 || cue.y < -1 || cue.y > TABLE_H + 1;
+        // 포켓 입구에 막 들어서는 공(곧 포켓 처리됨)은 제외 — 그 외에는 레일 밖으로 나가면 안 된다
+        const nearPocket = table.pockets.some((p) => Math.hypot(cue.x - p.x, cue.y - p.y) < 40);
+        if (cue.active && out && !nearPocket) escaped = true;
       });
       expect(escaped).toBe(false);
     }
@@ -155,6 +156,76 @@ describe('PhysicsEngine', () => {
         }
       }
     }
+  });
+
+  describe('스핀', () => {
+    function straightShot(top: number): { final: number; contact: number } {
+      // 큐볼 스핀은 천 마찰로 줄어들므로 가까운 거리에서 맞춘다
+      const cue = new Ball(0, 200, 250);
+      const obj = new Ball(1, 300, 250);
+      const engine = new PhysicsEngine(table, [cue, obj]);
+      const spin: Spin = { side: 0, top };
+      applyShotSpin(cue, 0, 400, spin);
+      let contact = NaN;
+      for (let i = 0; i < 60 * 20; i++) {
+        engine.step(FRAME);
+        if (Number.isNaN(contact) && obj.vx > 0) contact = cue.x;
+        if (!engine.isMoving()) break;
+      }
+      expect(engine.isMoving()).toBe(false);
+      return { final: cue.x, contact };
+    }
+
+    it('드로우는 맞은 뒤 뒤로, 팔로우는 앞으로 나아간다', () => {
+      const draw = straightShot(-1);
+      const mid = straightShot(0);
+      const follow = straightShot(1);
+      expect(draw.final).toBeLessThan(draw.contact - 20);
+      expect(follow.final).toBeGreaterThan(follow.contact + 20);
+      expect(draw.final).toBeLessThan(mid.final);
+      expect(mid.final).toBeLessThan(follow.final);
+    });
+
+    it('top = 0 이면 처음부터 미끄럼 없이 구른다 (접촉점 속도 0)', () => {
+      const cue = new Ball(0, 250, 250);
+      applyShotSpin(cue, 0.7, 800, NO_SPIN);
+      const ux = cue.vx - BALL_R * cue.wy;
+      const uy = cue.vy + BALL_R * cue.wx;
+      expect(Math.hypot(ux, uy)).toBeLessThan(1e-6);
+    });
+
+    it('사이드 스핀은 쿠션에서 반사 방향을 비튼다 (좌/우 대칭)', () => {
+      const bounce = (side: number): number => {
+        const cue = new Ball(0, 300, 250);
+        const engine = new PhysicsEngine(table, [cue]);
+        applyShotSpin(cue, Math.PI / 2, 900, { side, top: 0 });
+        let vx = 0;
+        for (let i = 0; i < 300; i++) {
+          engine.step(FRAME);
+          if (cue.vy < 0) {
+            vx = cue.vx;
+            break;
+          }
+        }
+        return vx;
+      };
+      const right = bounce(1);
+      const left = bounce(-1);
+      const none = bounce(0);
+      expect(Math.abs(none)).toBeLessThan(1);
+      expect(Math.abs(right)).toBeGreaterThan(15);
+      expect(right * left).toBeLessThan(0);
+      expect(Math.abs(right + left)).toBeLessThan(5);
+    });
+
+    it('스핀이 있어도 모든 공은 결국 완전히 정지한다', () => {
+      const cue = new Ball(0, 250, 250);
+      const engine = new PhysicsEngine(table, [cue]);
+      applyShotSpin(cue, 0.3, 1800, { side: 0.8, top: -0.8 });
+      simulate(engine, 30);
+      expect(engine.isMoving()).toBe(false);
+      expect(cue.wz).toBe(0);
+    });
   });
 
   it('랙 구성: 15개, 8번 중앙, 뒷줄 양끝은 솔리드/스트라이프', () => {

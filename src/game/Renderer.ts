@@ -51,6 +51,11 @@ export class Renderer {
   private builtScale = 0;
   private camZoom = 1;
   private camFocus: { x: number; y: number } | null = null;
+  /**
+   * 세로로 긴 화면(휴대폰 세로)에서는 테이블을 반시계 90° 돌려 그린다.
+   * 브레이크(랙) 쪽이 위, 헤드 쪽이 아래. 화면에 꽉 차서 공이 훨씬 커진다.
+   */
+  private rotated = false;
 
   constructor(
     private readonly canvas: HTMLCanvasElement,
@@ -67,10 +72,31 @@ export class Renderer {
     this.canvas.width = Math.round(cssW * dpr);
     this.canvas.height = Math.round(cssH * dpr);
 
-    const fit = 0.965;
-    this.fitScale = Math.min((cssW * fit) / VIEW_W, (cssH * fit) / VIEW_H);
+    this.rotated = cssH > cssW * 1.02;
+    const fit = this.rotated ? 0.985 : 0.965;
+    this.fitScale = Math.min((cssW * fit) / this.footW(), (cssH * fit) / this.footH());
     this.applyCamera();
     this.rebuildLayer();
+  }
+
+  /** 화면에 실제로 차지하는 테이블(프레임 포함) 가로/세로 — 월드 단위 */
+  private footW(): number {
+    return this.rotated ? VIEW_H : VIEW_W;
+  }
+  private footH(): number {
+    return this.rotated ? VIEW_W : VIEW_H;
+  }
+
+  /** 월드 좌표 → 화면 발자국 좌표(프레임 좌상단 기준, 월드 단위) */
+  private toFoot(wx: number, wy: number): { u: number; v: number } {
+    const vx = wx + FRAME_MARGIN;
+    const vy = wy + FRAME_MARGIN;
+    return this.rotated ? { u: vy, v: VIEW_W - vx } : { u: vx, v: vy };
+  }
+
+  /** 지금 화면이 테이블을 돌려 그리는 중인가 */
+  get isRotated(): boolean {
+    return this.rotated;
   }
 
   /**
@@ -96,18 +122,17 @@ export class Renderer {
     this.scale = this.fitScale * zoom;
     this.pxScale = this.scale * this.dpr;
 
+    const viewW = this.footW() * this.scale;
+    const viewH = this.footH() * this.scale;
     if (!this.camFocus || zoom <= 1) {
-      this.offX = (this.cssW - VIEW_W * this.scale) / 2;
-      this.offY = (this.cssH - VIEW_H * this.scale) / 2;
+      this.offX = (this.cssW - viewW) / 2;
+      this.offY = (this.cssH - viewH) / 2;
       return;
     }
 
-    const vx = this.camFocus.x + FRAME_MARGIN;
-    const vy = this.camFocus.y + FRAME_MARGIN;
-    let offX = this.cssW / 2 - vx * this.scale;
-    let offY = this.cssH / 2 - vy * this.scale;
-    const viewW = VIEW_W * this.scale;
-    const viewH = VIEW_H * this.scale;
+    const f = this.toFoot(this.camFocus.x, this.camFocus.y);
+    let offX = this.cssW / 2 - f.u * this.scale;
+    let offY = this.cssH / 2 - f.v * this.scale;
     if (viewW > this.cssW) offX = clamp(offX, this.cssW - viewW, 0);
     else offX = (this.cssW - viewW) / 2;
     if (viewH > this.cssH) offY = clamp(offY, this.cssH - viewH, 0);
@@ -130,10 +155,12 @@ export class Renderer {
     const rect = this.canvas.getBoundingClientRect();
     const px = clientX - rect.left;
     const py = clientY - rect.top;
-    return {
-      x: (px - this.offX) / this.scale - FRAME_MARGIN,
-      y: (py - this.offY) / this.scale - FRAME_MARGIN,
-    };
+    const u = (px - this.offX) / this.scale;
+    const v = (py - this.offY) / this.scale;
+    if (this.rotated) {
+      return { x: VIEW_W - v - FRAME_MARGIN, y: u - FRAME_MARGIN };
+    }
+    return { x: u - FRAME_MARGIN, y: v - FRAME_MARGIN };
   }
 
   private buildShadowSprite(): void {
@@ -162,32 +189,32 @@ export class Renderer {
     ctx.setTransform(1, 0, 0, 1, 0, 0);
     ctx.clearRect(0, 0, this.canvas.width, this.canvas.height);
 
+    // 테이블 프레임(view) 좌표계: 회전 모드에서는 -90° 회전 + 이동
+    const rot = this.rotated;
+    const setView = (): void => {
+      if (rot) {
+        ctx.setTransform(0, -px, px, 0, this.offX * dpr, (this.offY + VIEW_W * this.scale) * dpr);
+      } else {
+        ctx.setTransform(px, 0, 0, px, this.offX * dpr, this.offY * dpr);
+      }
+    };
+
     // 테이블 드롭 섀도 + 정적 레이어
-    const tx = this.offX * dpr;
-    const ty = this.offY * dpr;
-    const tw = VIEW_W * px;
-    const th = VIEW_H * px;
     ctx.save();
     ctx.shadowColor = 'rgba(0,0,0,0.6)';
     ctx.shadowBlur = 36 * dpr;
     ctx.shadowOffsetY = 14 * dpr;
     ctx.fillStyle = '#000';
-    ctx.translate(tx, ty);
-    ctx.scale(px, px);
+    setView();
     roundRect(ctx, 0, 0, VIEW_W, VIEW_H, FRAME_RADIUS);
     ctx.fill();
     ctx.restore();
-    ctx.drawImage(this.layer.canvas, tx, ty, tw, th);
+    setView();
+    ctx.drawImage(this.layer.canvas, 0, 0, VIEW_W, VIEW_H);
 
-    // 월드 좌표계
-    ctx.setTransform(
-      px,
-      0,
-      0,
-      px,
-      (this.offX + FRAME_MARGIN * this.scale) * dpr,
-      (this.offY + FRAME_MARGIN * this.scale) * dpr,
-    );
+    // 월드 좌표계 (view 좌표계에서 프레임 두께만큼 이동)
+    setView();
+    ctx.translate(FRAME_MARGIN, FRAME_MARGIN);
 
     this.drawBallShadows(s);
     if (s.guide && s.guideAlpha > 0.01) this.drawGuide(s);
@@ -220,6 +247,9 @@ export class Renderer {
     const sh = this.shadowSprite;
     if (!sh) return;
     const size = sh.width / this.pxScale;
+    // 그림자는 화면 기준 우하단으로 떨어진다 (회전 모드에서는 월드 오프셋을 돌려준다)
+    const ox = this.rotated ? -3.4 : 2.2;
+    const oy = this.rotated ? 2.2 : 3.4;
     for (const b of s.balls) {
       let alpha = 1;
       let scale = 1;
@@ -237,7 +267,7 @@ export class Renderer {
       }
       ctx.globalAlpha = alpha;
       const w = size * scale;
-      ctx.drawImage(sh, x + 2.2 - w / 2, y + 3.4 - w / 2, w, w);
+      ctx.drawImage(sh, x + ox - w / 2, y + oy - w / 2, w, w);
     }
     ctx.globalAlpha = 1;
   }
@@ -261,10 +291,10 @@ export class Renderer {
       const x = b.x + (p.x - b.x) * k;
       const y = b.y + (p.y - b.y) * k;
       const sc = 1 - 0.42 * t;
-      const sprite = this.sprites.get(b);
+      const sprite = this.sprites.get(b, this.rotated);
       const w = (sprite.width / px) * sc;
       ctx.globalAlpha = 1 - t * t * 0.95;
-      ctx.drawImage(sprite, x - w / 2, y - w / 2, w, w);
+      this.drawSprite(sprite, x, y, w);
       // 빨려 들어가며 어두워지는 효과
       ctx.globalAlpha = t * 0.85;
       ctx.fillStyle = '#000';
@@ -275,10 +305,24 @@ export class Renderer {
     ctx.globalAlpha = 1;
 
     for (const b of active) {
-      const sprite = this.sprites.get(b);
+      const sprite = this.sprites.get(b, this.rotated);
       const w = sprite.width / px;
-      ctx.drawImage(sprite, b.x - w / 2, b.y - w / 2, w, w);
+      this.drawSprite(sprite, b.x, b.y, w);
     }
+  }
+
+  /** 스프라이트는 항상 화면 기준 정방향으로 그린다 (회전 모드에서는 반대로 돌려 상쇄) */
+  private drawSprite(sprite: HTMLCanvasElement, x: number, y: number, w: number): void {
+    const ctx = this.ctx;
+    if (!this.rotated) {
+      ctx.drawImage(sprite, x - w / 2, y - w / 2, w, w);
+      return;
+    }
+    ctx.save();
+    ctx.translate(x, y);
+    ctx.rotate(Math.PI / 2);
+    ctx.drawImage(sprite, -w / 2, -w / 2, w, w);
+    ctx.restore();
   }
 
   // --------------------------------------------------------------- guide

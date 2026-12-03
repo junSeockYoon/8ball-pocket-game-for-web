@@ -20,7 +20,7 @@ import { PhysicsEngine } from './PhysicsEngine';
 import { createBalls } from './Rack';
 import { CueState, Renderer } from './Renderer';
 import { initialRules, PlayerIndex, resolveShot, RulesState, ShotEval } from './Rules';
-import { powerToSpeed } from './shot';
+import { applyShotSpin, clampSpin, NO_SPIN, powerToSpeed, type Spin } from './shot';
 import { ShotRecorder } from './ShotRecorder';
 import { Table } from './Table';
 import type { GameConfig, GamePhase, GameSnapshot, Notice, ShotReport } from './types';
@@ -77,6 +77,8 @@ export class GameEngine {
   private mouse: Vec2 = { x: HEAD_SPOT.x + 200, y: HEAD_SPOT.y };
   private pullAnchor: Vec2 = { x: 0, y: 0 };
   private power = 0;
+  /** 큐볼 타점 (샷 후 중앙으로 되돌아간다) */
+  private spin: Spin = NO_SPIN;
   private strikeT = 0;
   private strikeFromGap = IDLE_GAP;
   private cueAlpha = 0;
@@ -186,6 +188,7 @@ export class GameEngine {
     this.rules = initialRules();
     this.phase = 'aiming';
     this.power = 0;
+    this.spin = NO_SPIN;
     this.pocketed = [];
     this.shots = 0;
     this.lastShot = null;
@@ -259,6 +262,16 @@ export class GameEngine {
     this.finishPull();
   }
 
+  /** 큐볼 타점 지정 (단위 원 안으로 제한). 사람 차례에만 가능 */
+  setSpin(side: number, top: number): void {
+    if (this.isBotTurn()) return;
+    if (this.phase !== 'aiming' && this.phase !== 'pulling' && this.phase !== 'placing') return;
+    const next = clampSpin(Math.round(side * 100) / 100, Math.round(top * 100) / 100);
+    if (next.side === this.spin.side && next.top === this.spin.top) return;
+    this.spin = next;
+    this.commit();
+  }
+
   /** 조준을 라디안만큼 돌린다 (터치용 미세 조절) */
   nudgeAim(delta: number): void {
     if (this.isBotTurn()) return;
@@ -329,6 +342,7 @@ export class GameEngine {
       lastShot: this.lastShot,
       placeValid: this.placeValid,
       zoomed: this.zoomed,
+      spin: this.spin,
     };
   }
 
@@ -452,8 +466,7 @@ export class GameEngine {
     const cue = this.cueBall;
     cue.x = clamp(x, BALL_R, TABLE_W - BALL_R);
     cue.y = clamp(y, BALL_R, TABLE_H - BALL_R);
-    cue.vx = 0;
-    cue.vy = 0;
+    cue.halt();
     const next = this.spotFree(cue.x, cue.y);
     if (next !== this.placeValid) {
       this.placeValid = next;
@@ -523,8 +536,7 @@ export class GameEngine {
   private fire(): void {
     const cue = this.cueBall;
     const speed = powerToSpeed(this.power);
-    cue.vx = Math.cos(this.aimAngle) * speed;
-    cue.vy = Math.sin(this.aimAngle) * speed;
+    applyShotSpin(cue, this.aimAngle, speed, this.spin);
 
     this.activeBefore = this.balls.filter((b) => b.id !== 0 && b.active).map((b) => b.id);
     this.recorder.reset();
@@ -532,6 +544,7 @@ export class GameEngine {
     this.shots++;
     this.phase = 'rolling';
     this.power = 0;
+    this.spin = NO_SPIN;
     this.notice = null;
     this.commit();
   }
@@ -568,8 +581,7 @@ export class GameEngine {
         const spot = this.findFreeSpot(HEAD_SPOT.x, HEAD_SPOT.y, cue);
         cue.x = spot.x;
         cue.y = spot.y;
-        cue.vx = 0;
-        cue.vy = 0;
+        cue.halt();
         cue.state = 'active';
         cue.pocketIndex = -1;
         cue.resetOrientation();
@@ -610,8 +622,7 @@ export class GameEngine {
     const spot = this.findFreeSpot(FOOT_SPOT.x, FOOT_SPOT.y, eight);
     eight.x = spot.x;
     eight.y = spot.y;
-    eight.vx = 0;
-    eight.vy = 0;
+    eight.halt();
     eight.state = 'active';
     eight.pocketIndex = -1;
     this.pocketed = this.pocketed.filter((id) => id !== 8);
@@ -670,7 +681,7 @@ export class GameEngine {
       }
     }
     const angle = best ? Math.atan2(best.y - cue.y, best.x - cue.x) : 0;
-    return { angle, speed: 900, power: 0.5, placement: null, score: 0, evaluated: 0 };
+    return { angle, speed: 900, power: 0.5, spin: NO_SPIN, placement: null, score: 0, evaluated: 0 };
   }
 
   private updateBot(dt: number): void {
@@ -723,6 +734,7 @@ export class GameEngine {
           this.aimAngle = plan.angle;
           r.stage = 'pulling';
           r.t = 0;
+          this.spin = plan.spin;
           this.phase = 'pulling';
           this.power = 0;
           this.commit();

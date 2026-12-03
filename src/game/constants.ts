@@ -55,8 +55,22 @@ export const PHYSICS = {
   MAX_FRAME_DT: 0.05,
 
   /** 구름 마찰: 등감속(u/s²) + 점성 감쇠(1/s) */
-  ROLL_DECEL: 250,
+  ROLL_DECEL: 210,
   ROLL_DAMPING: 0.1,
+  /**
+   * 미끄럼 마찰 μ·g (u/s²). 접촉점 속도(공 표면이 천에 닿는 점)가 0이 아니면
+   * 이 가속도로 속도와 스핀이 서로 맞춰질 때까지 미끄러진다.
+   */
+  SLIDE_FRICTION: 620,
+  /** 접촉점 속도가 이 이하이면 "구르는 중"으로 본다 (u/s) */
+  SLIP_EPS: 6,
+  /** 사이드 스핀(수직축 회전)이 천 마찰로 줄어드는 비율 (rad/s²) */
+  SPIN_DECAY: 22,
+  /** 쿠션 접촉점 마찰계수 / 접선 속도 반영 비율(쿠션 고무의 순응성) */
+  CUSHION_FRICTION: 0.16,
+  CUSHION_SLIP_K: 0.2,
+  /** 공-공 마찰계수 (스로우와 스핀 전달) */
+  BALL_FRICTION: 0.04,
   /** 이 속도 이하이면 완전 정지 (vx = vy = 0) */
   STOP_SPEED: 7,
 
@@ -67,13 +81,21 @@ export const PHYSICS = {
   RAIL_RESTITUTION_SPEED_FALLOFF: 12000,
   /** 조(jaw)/너클은 딱딱해서 반발이 작다 */
   JAW_RESTITUTION: 0.55,
-  /** 쿠션 접선 방향 마찰 손실 */
-  CUSHION_TANGENT_LOSS: 0.03,
   /** 위치 보정 잔여 허용치 */
   POSITION_SLOP: 0.005,
 
   /** 이 속도 이상 충돌일 때만 이벤트(사운드) 발생 */
   MIN_EVENT_SPEED: 14,
+} as const;
+
+/** 타점(스핀) → 큐볼 초기 회전 매핑 */
+export const SPIN = {
+  /** top = +1 (최대 팔로우) 일 때 구름 회전 대비 배율 증가량 */
+  FOLLOW: 1.2,
+  /** top = -1 (최대 드로우) 일 때 구름 회전 대비 배율 감소량 (역회전) */
+  DRAW: 3.6,
+  /** side = ±1 일 때 사이드 스핀 크기 (v/R 배수) */
+  SIDE: 1.0,
 } as const;
 
 export const SHOT = {

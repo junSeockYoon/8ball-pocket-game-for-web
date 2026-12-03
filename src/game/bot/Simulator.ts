@@ -1,6 +1,7 @@
 import { Ball } from '../Ball';
 import { FIXED_DT } from '../constants';
 import { PhysicsEngine } from '../PhysicsEngine';
+import { applyShotSpin, NO_SPIN, type Spin } from '../shot';
 import { ShotRecorder } from '../ShotRecorder';
 import type { Table } from '../Table';
 import type { ShotReport } from '../types';
@@ -23,6 +24,7 @@ export function simulateShot(
   balls: readonly BotBall[],
   angle: number,
   speed: number,
+  spin: Spin = NO_SPIN,
   maxSeconds = 14,
 ): SimResult {
   const bs: Ball[] = balls.map((b) => {
@@ -34,10 +36,7 @@ export function simulateShot(
   const recorder = new ShotRecorder();
   const physics = new PhysicsEngine(table, bs, recorder.events);
 
-  if (cue) {
-    cue.vx = Math.cos(angle) * speed;
-    cue.vy = Math.sin(angle) * speed;
-  }
+  if (cue) applyShotSpin(cue, angle, speed, spin);
 
   const maxSteps = Math.ceil(maxSeconds / FIXED_DT);
   let steps = 0;

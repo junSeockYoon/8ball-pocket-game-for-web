@@ -54,7 +54,7 @@ export class PhysicsEngine {
       }
     }
 
-    if (maxSpeed === 0) {
+    if (maxSpeed === 0 && !this.isMoving()) {
       this.lastSubsteps = 0;
       this.time += dt;
       return;
@@ -79,21 +79,7 @@ export class PhysicsEngine {
     // 1) 마찰 + 이동
     for (const b of balls) {
       if (!b.active || !b.moving) continue;
-      const s = Math.hypot(b.vx, b.vy);
-      const ns = s - (PHYSICS.ROLL_DECEL + PHYSICS.ROLL_DAMPING * s) * h;
-      if (ns <= PHYSICS.STOP_SPEED) {
-        b.vx = 0;
-        b.vy = 0;
-        continue;
-      }
-      const k = ns / s;
-      b.vx *= k;
-      b.vy *= k;
-      const dx = b.vx * h;
-      const dy = b.vy * h;
-      b.x += dx;
-      b.y += dy;
-      if (b.trackRoll) b.roll(dx, dy);
+      this.applyTableFriction(b, h);
     }
 
     // 2) 공-공 충돌 (밀집 구간에서의 연쇄 전달을 위해 2회 반복)
@@ -121,6 +107,62 @@ export class PhysicsEngine {
       if (!b.active) continue;
       this.checkPocket(b);
     }
+  }
+
+  /**
+   * 천과의 마찰.
+   * - 접촉점 속도 u = v + ω×r 이 0이 아니면 미끄럼 마찰(일정 가속도)로 u 가 0이 될 때까지
+   *   속도와 스핀을 함께 조정한다 (팔로우/드로우가 나타나는 원인).
+   * - u ≈ 0 이면 순수 구름: 구름 저항으로 감속하며 스핀은 속도에 맞춰 따라간다.
+   */
+  private applyTableFriction(b: Ball, h: number): void {
+    const R = b.radius;
+    const ux = b.vx - R * b.wy;
+    const uy = b.vy + R * b.wx;
+    const us = Math.hypot(ux, uy);
+
+    // 사이드 스핀은 천 마찰로 서서히 줄어든다
+    if (b.wz !== 0) {
+      const d = PHYSICS.SPIN_DECAY * h;
+      b.wz = Math.abs(b.wz) <= d ? 0 : b.wz - Math.sign(b.wz) * d;
+    }
+
+    if (us > PHYSICS.SLIP_EPS) {
+      const a = PHYSICS.SLIDE_FRICTION;
+      const dec = 3.5 * a * h;
+      const f = Math.min(1, us / dec);
+      const ax = ux / us;
+      const ay = uy / us;
+      b.vx -= a * ax * h * f;
+      b.vy -= a * ay * h * f;
+      b.wx -= (2.5 * a * ay * h * f) / R;
+      b.wy += (2.5 * a * ax * h * f) / R;
+    } else {
+      const s = Math.hypot(b.vx, b.vy);
+      const ns = s - (PHYSICS.ROLL_DECEL + PHYSICS.ROLL_DAMPING * s) * h;
+      if (ns <= PHYSICS.STOP_SPEED) {
+        b.halt();
+        return;
+      }
+      const k = ns / s;
+      b.vx *= k;
+      b.vy *= k;
+      b.wy = b.vx / R;
+      b.wx = -b.vy / R;
+    }
+
+    // 미끄럼 중 속도가 임계 이하로 떨어진 경우에도 정지 처리 (스핀이 남아 있으면 계속 미끄러진다)
+    const sp = Math.hypot(b.vx, b.vy);
+    if (sp > 0 && sp <= PHYSICS.STOP_SPEED && Math.hypot(b.wx, b.wy) * R <= PHYSICS.STOP_SPEED) {
+      b.halt();
+      return;
+    }
+
+    const dx = b.vx * h;
+    const dy = b.vy * h;
+    b.x += dx;
+    b.y += dy;
+    if (b.trackRoll) b.spinBy(h);
   }
 
   private collideBalls(a: Ball, b: Ball, h: number): void {
@@ -156,11 +198,31 @@ export class PhysicsEngine {
         b.vx -= j * cx;
         b.vy -= j * cy;
 
+        // 접촉면 마찰: 상대 접선 속도(+사이드 스핀)에 의한 스로우와 스핀 전달
+        const tx = -cy;
+        const ty = cx;
+        const slip = rvx * tx + rvy * ty - a.radius * (a.wz + b.wz);
+        let fx = 0;
+        let fy = 0;
+        if (Math.abs(slip) > 1e-6) {
+          const sgn = slip > 0 ? 1 : -1;
+          const jt = Math.min(PHYSICS.BALL_FRICTION * j, Math.abs(slip) / 7);
+          fx = -sgn * jt * tx;
+          fy = -sgn * jt * ty;
+          a.vx += fx;
+          a.vy += fy;
+          b.vx -= fx;
+          b.vy -= fy;
+          const dw = (2.5 * sgn * jt) / a.radius;
+          a.wz += dw;
+          b.wz += dw;
+        }
+
         // 접촉 시점부터 새 속도로 τ 만큼 진행했던 것으로 위치를 재구성
-        a.x += j * cx * tau;
-        a.y += j * cy * tau;
-        b.x -= j * cx * tau;
-        b.y -= j * cy * tau;
+        a.x += (j * cx + fx) * tau;
+        a.y += (j * cy + fy) * tau;
+        b.x -= (j * cx + fx) * tau;
+        b.y -= (j * cy + fy) * tau;
 
         this.events.onBallCollision?.(a, b, -vn);
       }
@@ -241,13 +303,23 @@ export class PhysicsEngine {
       ball.vx -= (1 + e) * vn * nx;
       ball.vy -= (1 + e) * vn * ny;
 
-      // 접선 방향 마찰 손실
+      // 접촉점 마찰: 사이드 스핀이 있으면 쿠션에서 튕기는 각도가 바뀐다
       const tx = -ny;
       const ty = nx;
       const vt = ball.vx * tx + ball.vy * ty;
-      const loss = vt * PHYSICS.CUSHION_TANGENT_LOSS;
-      ball.vx -= tx * loss;
-      ball.vy -= ty * loss;
+      const R = ball.radius;
+      const slip = PHYSICS.CUSHION_SLIP_K * vt - R * ball.wz;
+      if (Math.abs(slip) > 1e-6) {
+        const sgn = slip > 0 ? 1 : -1;
+        const jn = (1 + e) * impact;
+        const jt = Math.min(
+          PHYSICS.CUSHION_FRICTION * jn,
+          Math.abs(slip) / (PHYSICS.CUSHION_SLIP_K + 2.5),
+        );
+        ball.vx -= tx * sgn * jt;
+        ball.vy -= ty * sgn * jt;
+        ball.wz += (2.5 * sgn * jt) / R;
+      }
 
       // 접촉 시점부터 반사 후 속도로 진행했다고 보고 위치 재구성 (= 침투 깊이 * (1+e))
       const push = pen * (1 + e);
@@ -286,8 +358,7 @@ export class PhysicsEngine {
     ball.state = 'pocketed';
     ball.pocketIndex = idx;
     ball.pocketedAt = this.time;
-    ball.vx = 0;
-    ball.vy = 0;
+    ball.halt();
     this.events.onPocket?.(ball, table.pockets[idx], speed);
   }
 }

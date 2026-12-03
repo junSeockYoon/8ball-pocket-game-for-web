@@ -11,6 +11,8 @@ interface Props {
   onEnd: () => void;
   onNudge: (delta: number) => void;
   onPlace: () => void;
+  /** bar: 세로 모드 한 줄 / panel: 가로 모드 옆 패널 (조준 버튼 위, 파워 바 아래) */
+  variant?: 'bar' | 'panel';
 }
 
 const NUDGE = 0.012;
@@ -26,6 +28,7 @@ export function TouchControls({
   onEnd,
   onNudge,
   onPlace,
+  variant = 'bar',
 }: Props) {
   const trackRef = useRef<HTMLDivElement>(null);
   const dragging = useRef(false);
@@ -39,11 +42,35 @@ export function TouchControls({
     return t < 0 ? 0 : t > 1 ? 1 : t;
   };
 
+  const panel = variant === 'panel';
+
+  const nudgeLeft = (
+    <NudgeButton label="조준 왼쪽" onStep={() => onNudge(-NUDGE)} disabled={busy || placing} wide={panel}>
+      ‹
+    </NudgeButton>
+  );
+  const nudgeRight = (
+    <NudgeButton label="조준 오른쪽" onStep={() => onNudge(NUDGE)} disabled={busy || placing} wide={panel}>
+      ›
+    </NudgeButton>
+  );
+
   return (
-    <div className="flex items-center gap-2 px-2 pt-1 pb-[max(0.4rem,env(safe-area-inset-bottom))] select-none">
-      <NudgeButton label="조준 왼쪽" onStep={() => onNudge(-NUDGE)} disabled={busy || placing}>
-        ‹
-      </NudgeButton>
+    <div
+      className={
+        panel
+          ? 'flex flex-col gap-2 select-none'
+          : 'flex items-center gap-2 px-2 pt-1 pb-[max(0.4rem,env(safe-area-inset-bottom))] select-none'
+      }
+    >
+      {panel ? (
+        <div className="flex gap-2">
+          {nudgeLeft}
+          {nudgeRight}
+        </div>
+      ) : (
+        nudgeLeft
+      )}
 
       {placing ? (
         <button
@@ -100,9 +127,7 @@ export function TouchControls({
         </div>
       )}
 
-      <NudgeButton label="조준 오른쪽" onStep={() => onNudge(NUDGE)} disabled={busy || placing}>
-        ›
-      </NudgeButton>
+      {!panel && nudgeRight}
     </div>
   );
 }
@@ -112,11 +137,13 @@ function NudgeButton({
   disabled,
   onStep,
   children,
+  wide = false,
 }: {
   label: string;
   disabled: boolean;
   onStep: () => void;
   children: ReactNode;
+  wide?: boolean;
 }) {
   const timer = useRef<number>(0);
   const stop = () => {
@@ -127,7 +154,7 @@ function NudgeButton({
     <button
       aria-label={label}
       disabled={disabled}
-      className="h-12 w-11 shrink-0 rounded-xl border border-white/15 bg-white/10 text-2xl font-bold text-white transition active:bg-white/20 disabled:opacity-30"
+      className={`h-12 shrink-0 rounded-xl ${wide ? 'flex-1' : 'w-11'} border border-white/15 bg-white/10 text-2xl font-bold text-white transition active:bg-white/20 disabled:opacity-30`}
       onPointerDown={(e) => {
         if (disabled) return;
         try {
