@@ -17,10 +17,10 @@ export function MenuOverlay({ initial, onStart }: Props) {
   const [difficulty, setDifficulty] = useState<Difficulty>(initial.difficulty);
 
   return (
-    <div className="absolute inset-0 z-30 flex items-center justify-center bg-[#050912]/80 backdrop-blur-sm">
-      <div className="w-[min(560px,92vw)] rounded-3xl border border-white/10 bg-gradient-to-b from-[#121a2e] to-[#0a0f1e] p-8 shadow-[0_30px_80px_rgba(0,0,0,0.7)]">
+    <div className="absolute inset-0 z-30 flex items-center justify-center overflow-y-auto bg-[#050912]/80 p-3 backdrop-blur-sm">
+      <div className="my-auto w-[min(560px,100%)] rounded-3xl border border-white/10 bg-gradient-to-b from-[#121a2e] to-[#0a0f1e] p-5 shadow-[0_30px_80px_rgba(0,0,0,0.7)] sm:p-8">
         <div className="text-center">
-          <h2 className="text-3xl font-black tracking-[0.2em] text-white">
+          <h2 className="text-2xl font-black tracking-[0.16em] text-white sm:text-3xl sm:tracking-[0.2em]">
             8-BALL <span className="text-sky-400">POOL</span>
           </h2>
           <p className="mt-2 text-sm text-slate-400">모드를 고르고 게임을 시작하세요</p>
@@ -91,7 +91,7 @@ function ModeCard(props: {
   return (
     <button
       onClick={props.onClick}
-      className={`rounded-2xl border p-4 text-left transition active:scale-[0.97] ${
+      className={`rounded-2xl border p-3 text-left break-keep-all transition active:scale-[0.97] sm:p-4 ${
         props.selected
           ? 'border-sky-400/80 bg-sky-500/15 shadow-[0_0_24px_rgba(56,189,248,0.2)]'
           : 'border-white/10 bg-white/5 hover:bg-white/10'

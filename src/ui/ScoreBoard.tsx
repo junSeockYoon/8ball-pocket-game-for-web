@@ -3,20 +3,22 @@ import { BallIcon } from './BallIcon';
 
 interface Props {
   state: GameSnapshot;
+  compact: boolean;
 }
 
 const GROUP_LABEL: Record<Group, string> = { solids: '솔리드 1–7', stripes: '스트라이프 9–15' };
 
 /** 두 플레이어의 이름 · 그룹 · 남은 공 · 차례 표시 */
-export function ScoreBoard({ state }: Props) {
+export function ScoreBoard({ state, compact }: Props) {
   const { rules, playerNames, pocketed, phase, botTurn } = state;
   const live = phase !== 'menu';
 
   return (
-    <div className="flex flex-wrap items-stretch justify-center gap-2 px-4 pb-1 sm:gap-3">
+    <div className={`flex items-stretch justify-center ${compact ? 'gap-1.5 px-2 pb-0.5' : 'flex-wrap gap-2 px-4 pb-1 sm:gap-3'}`}>
       {[0, 1].map((i) => (
         <PlayerCard
           key={i}
+          compact={compact}
           index={i as 0 | 1}
           name={playerNames[i]}
           group={rules.groups[i]}
@@ -32,6 +34,7 @@ export function ScoreBoard({ state }: Props) {
 }
 
 interface CardProps {
+  compact: boolean;
   index: 0 | 1;
   name: string;
   group: Group | null;
@@ -42,22 +45,26 @@ interface CardProps {
   thinking: boolean;
 }
 
-function PlayerCard({ index, name, group, pocketed, active, winner, ballInHand, thinking }: CardProps) {
+function PlayerCard({ compact, index, name, group, pocketed, active, winner, ballInHand, thinking }: CardProps) {
   const ids = group ? ballsOfGroup(group) : [];
   const left = ids.filter((id) => !pocketed.includes(id)).length;
   const eightReady = group !== null && left === 0 && !pocketed.includes(8);
 
   return (
     <div
-      className={`relative flex min-w-[260px] flex-1 items-center gap-3 rounded-2xl border px-3 py-2 transition-all duration-300 sm:px-4 ${
+      className={`relative flex min-w-0 flex-1 items-center rounded-2xl border transition-all duration-300 ${
+        compact ? 'gap-1.5 px-2 py-1' : 'min-w-[260px] gap-3 px-3 py-2 sm:px-4'
+      } ${
         active
           ? 'border-sky-400/70 bg-sky-500/10 shadow-[0_0_24px_rgba(56,189,248,0.25)]'
           : 'border-white/10 bg-black/30'
       } ${winner ? 'border-amber-300/80 bg-amber-400/10 shadow-[0_0_28px_rgba(251,191,36,0.35)]' : ''}`}
-      style={{ maxWidth: 520 }}
+      style={compact ? undefined : { maxWidth: 520 }}
     >
       <div
-        className={`flex h-9 w-9 shrink-0 items-center justify-center rounded-full text-sm font-black ${
+        className={`flex shrink-0 items-center justify-center rounded-full font-black ${
+          compact ? 'h-6 w-6 text-[10px]' : 'h-9 w-9 text-sm'
+        } ${
           index === 0 ? 'bg-sky-500 text-white' : 'bg-fuchsia-500 text-white'
         }`}
       >
@@ -66,7 +73,7 @@ function PlayerCard({ index, name, group, pocketed, active, winner, ballInHand, 
 
       <div className="min-w-0 flex-1">
         <div className="flex items-center gap-2">
-          <span className="truncate text-sm font-bold text-white">{name}</span>
+          <span className={`truncate font-bold text-white ${compact ? 'text-xs' : 'text-sm'}`}>{name}</span>
           {active && (
             <span className="rounded bg-sky-400/20 px-1.5 py-0.5 text-[10px] font-bold tracking-wider text-sky-200">
               {thinking ? '생각 중…' : 'TURN'}
@@ -83,17 +90,17 @@ function PlayerCard({ index, name, group, pocketed, active, winner, ballInHand, 
             </span>
           )}
         </div>
-        <div className="mt-1 flex flex-wrap items-center gap-1">
+        <div className={`mt-0.5 flex items-center ${compact ? 'gap-0.5' : 'mt-1 flex-wrap gap-1'}`}>
           {group ? (
             <>
               {ids.map((id) => (
-                <BallIcon key={id} id={id} size={21} dim={pocketed.includes(id)} />
+                <BallIcon key={id} id={id} size={compact ? 13 : 21} dim={pocketed.includes(id)} />
               ))}
-              <span className="mx-1 h-5 w-px bg-white/10" />
-              <BallIcon id={8} size={21} dim={!eightReady} />
+              <span className="mx-0.5 h-4 w-px bg-white/10" />
+              <BallIcon id={8} size={compact ? 13 : 21} dim={!eightReady} />
             </>
           ) : (
-            <span className="text-xs text-slate-400">그룹 미정 · 첫 포켓 시 자동 배정</span>
+            <span className="text-[11px] text-slate-400">{compact ? '그룹 미정' : '그룹 미정 · 첫 포켓 시 자동 배정'}</span>
           )}
         </div>
       </div>

@@ -41,10 +41,16 @@ export class Renderer {
 
   private dpr = 1;
   private cssW = 0;
+  private cssH = 0;
+  /** 테이블 전체가 화면에 들어가는 배율 */
+  private fitScale = 1;
   private scale = 1;
   private offX = 0;
   private offY = 0;
   private pxScale = 1;
+  private builtScale = 0;
+  private camZoom = 1;
+  private camFocus: { x: number; y: number } | null = null;
 
   constructor(
     private readonly canvas: HTMLCanvasElement,
@@ -56,16 +62,63 @@ export class Renderer {
   resize(cssW: number, cssH: number, dpr: number): void {
     if (cssW <= 0 || cssH <= 0) return;
     this.cssW = cssW;
+    this.cssH = cssH;
     this.dpr = dpr;
     this.canvas.width = Math.round(cssW * dpr);
     this.canvas.height = Math.round(cssH * dpr);
 
     const fit = 0.965;
-    this.scale = Math.min((cssW * fit) / VIEW_W, (cssH * fit) / VIEW_H);
-    this.offX = (cssW - VIEW_W * this.scale) / 2;
-    this.offY = (cssH - VIEW_H * this.scale) / 2;
-    this.pxScale = this.scale * dpr;
+    this.fitScale = Math.min((cssW * fit) / VIEW_W, (cssH * fit) / VIEW_H);
+    this.applyCamera();
+    this.rebuildLayer();
+  }
 
+  /**
+   * zoom > 1 이면 focus(월드 좌표)를 화면 가운데로 당겨 공을 크게 본다.
+   * 입력 좌표 변환도 같은 카메라를 쓴다.
+   */
+  setCamera(zoom: number, focus: { x: number; y: number } | null): void {
+    const next = focus ? zoom : 1;
+    const same =
+      next === this.camZoom &&
+      (focus === null) === (this.camFocus === null) &&
+      (focus === null ||
+        (this.camFocus !== null && focus.x === this.camFocus.x && focus.y === this.camFocus.y));
+    this.camZoom = next;
+    this.camFocus = focus;
+    if (same && next === 1) return;
+    this.applyCamera();
+    if (Math.abs(this.pxScale - this.builtScale) > 0.08) this.rebuildLayer();
+  }
+
+  private applyCamera(): void {
+    const zoom = this.camFocus ? this.camZoom : 1;
+    this.scale = this.fitScale * zoom;
+    this.pxScale = this.scale * this.dpr;
+
+    if (!this.camFocus || zoom <= 1) {
+      this.offX = (this.cssW - VIEW_W * this.scale) / 2;
+      this.offY = (this.cssH - VIEW_H * this.scale) / 2;
+      return;
+    }
+
+    const vx = this.camFocus.x + FRAME_MARGIN;
+    const vy = this.camFocus.y + FRAME_MARGIN;
+    let offX = this.cssW / 2 - vx * this.scale;
+    let offY = this.cssH / 2 - vy * this.scale;
+    const viewW = VIEW_W * this.scale;
+    const viewH = VIEW_H * this.scale;
+    if (viewW > this.cssW) offX = clamp(offX, this.cssW - viewW, 0);
+    else offX = (this.cssW - viewW) / 2;
+    if (viewH > this.cssH) offY = clamp(offY, this.cssH - viewH, 0);
+    else offY = (this.cssH - viewH) / 2;
+    this.offX = offX;
+    this.offY = offY;
+  }
+
+  private rebuildLayer(): void {
+    if (this.pxScale <= 0) return;
+    this.builtScale = this.pxScale;
     this.layer.build(this.table, this.pxScale);
     this.sprites.configure(BALL_R * this.pxScale);
     this.buildShadowSprite();
@@ -73,6 +126,7 @@ export class Renderer {
 
   /** 브라우저 클라이언트 좌표 → 월드 좌표 (0,0 = 펠트 좌상단) */
   clientToWorld(clientX: number, clientY: number): { x: number; y: number } {
+    this.applyCamera();
     const rect = this.canvas.getBoundingClientRect();
     const px = clientX - rect.left;
     const py = clientY - rect.top;
@@ -101,8 +155,9 @@ export class Renderer {
   render(s: RenderState): void {
     const ctx = this.ctx;
     const dpr = this.dpr;
-    const px = this.pxScale;
     if (this.cssW === 0) return;
+    this.applyCamera();
+    const px = this.pxScale;
 
     ctx.setTransform(1, 0, 0, 1, 0, 0);
     ctx.clearRect(0, 0, this.canvas.width, this.canvas.height);

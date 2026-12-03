@@ -40,6 +40,10 @@ export interface GameSnapshot {
   notice: Notice | null;
   endReason: string | null;
   lastShot: ShotReport | null;
+  /** 볼 인 핸드에서 현재 큐볼 위치에 놓을 수 있는가 */
+  placeValid: boolean;
+  /** 터치에서 테이블을 확대해서 보고 있는가 */
+  zoomed: boolean;
 }
 
 /** 한 번의 샷에서 발생한 사건 기록 — 룰 판정의 입력 */

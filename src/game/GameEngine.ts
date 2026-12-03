@@ -82,6 +82,12 @@ export class GameEngine {
   private cueAlpha = 0;
   private guideAlpha = 0;
   private placeValid = true;
+  /** 터치 화면: 캔버스는 조준/배치만, 발사는 파워 바가 담당 */
+  private touchMode = false;
+  /** 터치에서 큐볼 주변을 확대해 조준한다 */
+  private zoomed = false;
+  /** 손가락으로 드래그하는 동안 카메라가 공을 쫓지 않게 고정 */
+  private frozenFocus: Vec2 | null = null;
 
   // 봇
   private botRun: BotRun | null = null;
@@ -223,6 +229,58 @@ export class GameEngine {
     this.setMuted(!this.muted);
   }
 
+  /** 굵은 포인터(휴대폰·태블릿)에서는 조준과 파워를 분리한다 */
+  setTouchControls(enabled: boolean): void {
+    if (this.touchMode === enabled) return;
+    this.touchMode = enabled;
+    if (enabled && this.phase === 'pulling') this.cancelShot();
+  }
+
+  /** 파워 바를 누르기 시작 */
+  beginTouchPower(): void {
+    if (!this.touchMode || this.isBotTurn()) return;
+    if (this.phase !== 'aiming' || !this.cueBall.active) return;
+    this.phase = 'pulling';
+    this.power = 0;
+    this.commit();
+  }
+
+  setTouchPower(power: number): void {
+    if (!this.touchMode || this.isBotTurn() || this.phase !== 'pulling') return;
+    const next = clamp(power, 0, 1);
+    if (next === this.power) return;
+    this.power = next;
+    this.commit();
+  }
+
+  /** 파워 바에서 손을 떼면 발사. 너무 약하면 취소 */
+  endTouchPower(): void {
+    if (!this.touchMode || this.isBotTurn()) return;
+    this.finishPull();
+  }
+
+  /** 조준을 라디안만큼 돌린다 (터치용 미세 조절) */
+  nudgeAim(delta: number): void {
+    if (this.isBotTurn()) return;
+    if (this.phase !== 'aiming' && this.phase !== 'pulling') return;
+    this.aimAngle += delta;
+  }
+
+  /** 터치에서 테이블을 키워 공을 크게 본다. 카메라가 큐볼을 따라간다 */
+  toggleZoom(): void {
+    this.zoomed = !this.zoomed;
+    this.commit();
+  }
+
+  /** 터치 배치: 드래그로 옮긴 뒤 버튼으로 확정 */
+  confirmPlacement(): void {
+    if (!this.touchMode || this.isBotTurn() || this.phase !== 'placing' || !this.placeValid) return;
+    this.rules = { ...this.rules, ballInHand: false };
+    this.phase = 'aiming';
+    this.updateAimFromMouse();
+    this.commit();
+  }
+
   private nameOf(p: PlayerIndex): string {
     if (this.config.mode === 'bot') {
       return p === 0 ? '나' : `BOT (${DIFFICULTY_LABEL[this.config.difficulty]})`;
@@ -269,6 +327,8 @@ export class GameEngine {
       notice: this.notice,
       endReason: this.endReason,
       lastShot: this.lastShot,
+      placeValid: this.placeValid,
+      zoomed: this.zoomed,
     };
   }
 
@@ -309,9 +369,31 @@ export class GameEngine {
     if (dx * dx + dy * dy > 16) this.aimAngle = Math.atan2(dy, dx);
   }
 
+  private handlePress(w: Vec2): void {
+    if (this.touchMode) this.frozenFocus = { x: this.cueBall.x, y: this.cueBall.y };
+    if (this.isBotTurn()) return;
+    if (this.phase === 'placing') {
+      this.moveCueTo(w.x, w.y);
+      if (this.touchMode || !this.placeValid) return;
+      this.rules = { ...this.rules, ballInHand: false };
+      this.phase = 'aiming';
+      this.updateAimFromMouse();
+      this.commit();
+      return;
+    }
+    if (this.phase !== 'aiming' || !this.cueBall.active) return;
+    this.updateAimFromMouse();
+    if (this.touchMode) return;
+    this.phase = 'pulling';
+    this.pullAnchor = w;
+    this.power = 0;
+    this.commit();
+  }
+
   private handleMove(w: Vec2): void {
     this.mouse = w;
     if (this.isBotTurn()) return;
+    if (this.touchMode && this.phase === 'pulling') return;
     if (this.phase === 'aiming') {
       this.updateAimFromMouse();
     } else if (this.phase === 'pulling') {
@@ -325,28 +407,14 @@ export class GameEngine {
     }
   }
 
-  private handlePress(w: Vec2): void {
-    if (this.isBotTurn()) return;
-    if (this.phase === 'placing') {
-      this.moveCueTo(w.x, w.y);
-      if (this.placeValid) {
-        this.rules = { ...this.rules, ballInHand: false };
-        this.phase = 'aiming';
-        this.updateAimFromMouse();
-        this.commit();
-      }
-      return;
-    }
-    if (this.phase !== 'aiming' || !this.cueBall.active) return;
-    this.updateAimFromMouse();
-    this.phase = 'pulling';
-    this.pullAnchor = w;
-    this.power = 0;
-    this.commit();
+  private handleRelease(): void {
+    this.frozenFocus = null;
+    if (this.touchMode || this.isBotTurn()) return;
+    this.finishPull();
   }
 
-  private handleRelease(): void {
-    if (this.isBotTurn() || this.phase !== 'pulling') return;
+  private finishPull(): void {
+    if (this.phase !== 'pulling') return;
     if (this.power < SHOT.MIN_POWER) {
       this.cancelShot();
       return;
@@ -386,7 +454,11 @@ export class GameEngine {
     cue.y = clamp(y, BALL_R, TABLE_H - BALL_R);
     cue.vx = 0;
     cue.vy = 0;
-    this.placeValid = this.spotFree(cue.x, cue.y);
+    const next = this.spotFree(cue.x, cue.y);
+    if (next !== this.placeValid) {
+      this.placeValid = next;
+      this.commit();
+    }
   }
 
   /** 기준점에서 가장 가까운 빈자리 (나선 탐색) */
@@ -704,6 +776,13 @@ export class GameEngine {
     if (cue.active && this.guideAlpha > 0.01) {
       guide = computeGuide(this.table, this.balls, cue, this.aimAngle);
     }
+    const zoom = this.touchMode && this.zoomed;
+    const focus = this.frozenFocus ?? {
+      x: cue.active ? cue.x : TABLE_W / 2,
+      y: cue.active ? cue.y : TABLE_H / 2,
+    };
+    r.setCamera(zoom ? 2.2 : 1, zoom ? focus : null);
+
     const cueState: CueState | null =
       cue.active && this.cueAlpha > 0.01
         ? { x: cue.x, y: cue.y, angle: this.aimAngle, gap: this.currentGap(), alpha: this.cueAlpha }

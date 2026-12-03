@@ -6,6 +6,7 @@ interface Props {
   config: GameConfig;
   shots: number;
   muted: boolean;
+  compact: boolean;
   onMenu: () => void;
   onToggleMute: () => void;
 }
@@ -22,7 +23,7 @@ const STATUS: Record<GamePhase, { text: string; tone: string }> = {
 
 const DIFF_LABEL = { easy: '쉬움', normal: '보통', hard: '어려움' } as const;
 
-export function Header({ phase, botTurn, config, shots, muted, onMenu, onToggleMute }: Props) {
+export function Header({ phase, botTurn, config, shots, muted, compact, onMenu, onToggleMute }: Props) {
   const st =
     botTurn && (phase === 'aiming' || phase === 'placing')
       ? { text: 'BOT 생각 중…', tone: 'bg-fuchsia-400' }
@@ -31,9 +32,13 @@ export function Header({ phase, botTurn, config, shots, muted, onMenu, onToggleM
     config.mode === 'bot' ? `VS BOT · ${DIFF_LABEL[config.difficulty]}` : '2인 대전';
 
   return (
-    <header className="flex flex-wrap items-center justify-between gap-x-4 gap-y-2 px-4 py-3 sm:px-6">
-      <div className="flex items-baseline gap-3 whitespace-nowrap">
-        <h1 className="text-lg font-black tracking-[0.18em] text-white sm:text-xl">
+    <header
+      className={`flex items-center justify-between gap-2 ${
+        compact ? 'px-3 py-1.5' : 'flex-wrap gap-y-2 px-4 py-3 sm:px-6'
+      }`}
+    >
+      <div className="flex min-w-0 items-baseline gap-2 whitespace-nowrap">
+        <h1 className={`font-black tracking-[0.14em] text-white ${compact ? 'text-sm' : 'text-lg sm:text-xl'}`}>
           8-BALL <span className="text-sky-400">POOL</span>
         </h1>
         {phase !== 'menu' && (
@@ -43,7 +48,11 @@ export function Header({ phase, botTurn, config, shots, muted, onMenu, onToggleM
         )}
       </div>
 
-      <div className="flex items-center gap-2 whitespace-nowrap rounded-full border border-white/10 bg-black/35 px-4 py-1.5 text-sm text-slate-200">
+      <div
+        className={`flex items-center gap-1.5 whitespace-nowrap rounded-full border border-white/10 bg-black/35 text-slate-200 ${
+          compact ? 'px-2.5 py-1 text-xs' : 'px-4 py-1.5 text-sm'
+        }`}
+      >
         <span className={`h-2.5 w-2.5 rounded-full ${st.tone} shadow-[0_0_10px_currentColor]`} />
         <span className="font-semibold">{st.text}</span>
         <span className="mx-1 h-4 w-px bg-white/15" />
@@ -54,16 +63,21 @@ export function Header({ phase, botTurn, config, shots, muted, onMenu, onToggleM
       <div className="flex items-center gap-2 whitespace-nowrap">
         <button
           onClick={onToggleMute}
-          className="rounded-lg border border-white/10 bg-white/5 px-3 py-1.5 text-sm font-medium text-slate-200 transition hover:bg-white/10 active:scale-95"
+          className={`rounded-lg border border-white/10 bg-white/5 font-medium text-slate-200 transition hover:bg-white/10 active:scale-95 ${
+            compact ? 'px-2 py-1 text-sm' : 'px-3 py-1.5 text-sm'
+          }`}
           title="사운드 켜기/끄기"
         >
-          {muted ? '🔇 음소거' : '🔊 사운드'}
+          {muted ? '🔇' : '🔊'}
+          <span className={compact ? 'sr-only' : 'ml-1'}>{muted ? '음소거' : '사운드'}</span>
         </button>
         <button
           onClick={onMenu}
-          className="rounded-lg bg-sky-500 px-4 py-1.5 text-sm font-bold text-white shadow-[0_4px_14px_rgba(14,165,233,0.4)] transition hover:bg-sky-400 active:scale-95"
+          className={`rounded-lg bg-sky-500 font-bold text-white shadow-[0_4px_14px_rgba(14,165,233,0.4)] transition hover:bg-sky-400 active:scale-95 ${
+            compact ? 'px-2.5 py-1 text-xs' : 'px-4 py-1.5 text-sm'
+          }`}
         >
-          새 게임
+          {compact ? '메뉴' : '새 게임'}
         </button>
       </div>
     </header>
