@@ -1,6 +1,12 @@
 import { Ball } from './Ball';
 import { BallSpriteRenderer } from './BallSprite';
-import { ballColor, BALL_R, FRAME_MARGIN, VIEW_H, VIEW_W } from './constants';
+import { ballColor, BALL_R, FOOT_SPOT, FRAME_MARGIN, VIEW_H, VIEW_W } from './constants';
+import {
+  drawBridgeHand,
+  drawDiamondHints,
+  drawLampOverlay,
+  Effects,
+} from './Effects';
 import { GuideResult } from './Guide';
 import { clamp, easeInQuad } from './math';
 import { Table } from './Table';
@@ -37,6 +43,11 @@ export interface RenderState {
   cue: CueState | null;
   /** 볼 인 핸드로 큐볼을 놓는 중이면 큐볼 위치와 유효 여부 */
   placing: { x: number; y: number; valid: boolean } | null;
+  effects?: Effects | null;
+  /** 브리지 손 표시 (조준/풀링) */
+  showBridge?: boolean;
+  /** 다이아몬드 뱅크 힌트 */
+  diamondHint?: boolean;
 }
 
 const POCKET_FALL_TIME = 0.34;
@@ -180,15 +191,16 @@ export class Renderer {
   }
 
   private buildShadowSprite(): void {
-    const size = Math.ceil(BALL_R * 3.4 * this.pxScale);
+    const size = Math.ceil(BALL_R * 3.6 * this.pxScale);
     const c = document.createElement('canvas');
     c.width = size;
     c.height = size;
     const g = c.getContext('2d')!;
     const r = size / 2;
-    const grad = g.createRadialGradient(r, r, r * 0.25, r, r, r);
-    grad.addColorStop(0, 'rgba(0,0,0,0.62)');
-    grad.addColorStop(0.55, 'rgba(0,0,0,0.38)');
+    // 천장 램프: 그림자가 공 바로 아래·약간 바깥으로 짧고 진하게
+    const grad = g.createRadialGradient(r, r * 0.92, r * 0.15, r, r, r);
+    grad.addColorStop(0, 'rgba(0,0,0,0.7)');
+    grad.addColorStop(0.5, 'rgba(0,0,0,0.32)');
     grad.addColorStop(1, 'rgba(0,0,0,0)');
     g.fillStyle = grad;
     g.fillRect(0, 0, size, size);
@@ -215,12 +227,20 @@ export class Renderer {
       }
     };
 
-    // 테이블 드롭 섀도 + 정적 레이어
+    // 테이블 무게감: 바닥 타원 그림자 + 드롭 섀도
     if (this.skin === 'classic') {
       ctx.save();
-      ctx.shadowColor = 'rgba(0,0,0,0.6)';
-      ctx.shadowBlur = 36 * dpr;
-      ctx.shadowOffsetY = 14 * dpr;
+      setView();
+      ctx.fillStyle = 'rgba(0,0,0,0.45)';
+      ctx.beginPath();
+      ctx.ellipse(VIEW_W / 2, VIEW_H + 18, VIEW_W * 0.42, 28, 0, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.restore();
+
+      ctx.save();
+      ctx.shadowColor = 'rgba(0,0,0,0.72)';
+      ctx.shadowBlur = 48 * dpr;
+      ctx.shadowOffsetY = 22 * dpr;
       ctx.fillStyle = '#000';
       setView();
       roundRect(ctx, 0, 0, VIEW_W, VIEW_H, FRAME_RADIUS);
@@ -234,11 +254,20 @@ export class Renderer {
     setView();
     ctx.translate(FRAME_MARGIN, FRAME_MARGIN);
 
+    if (s.effects) s.effects.drawRack(ctx, FOOT_SPOT.x, FOOT_SPOT.y);
+    if (s.effects) s.effects.drawUnderBalls(ctx);
     this.drawBallShadows(s);
     if (s.guide && s.guideAlpha > 0.01) this.drawGuide(s);
     this.drawBalls(s);
+    if (s.effects) s.effects.drawOverBalls(ctx, this.rotated);
     if (s.placing) this.drawPlacing(s);
-    if (s.cue && s.cue.alpha > 0.01) this.drawCue(s.cue);
+    if (s.cue && s.cue.alpha > 0.01) {
+      if (s.showBridge) drawBridgeHand(ctx, s.cue.x, s.cue.y, s.cue.angle, s.cue.gap, s.cue.alpha);
+      this.drawCue(s.cue);
+    }
+
+    // 천장 램프 오버레이 (공·큐 위 분위기)
+    drawLampOverlay(ctx, this.skin);
   }
 
   /** 볼 인 핸드: 큐볼 주변의 점선 링 (놓을 수 있으면 초록, 아니면 빨강) */
@@ -265,9 +294,9 @@ export class Renderer {
     const sh = this.shadowSprite;
     if (!sh || this.skin === 'chart') return;
     const size = sh.width / this.pxScale;
-    // 그림자는 화면 기준 우하단으로 떨어진다 (회전 모드에서는 월드 오프셋을 돌려준다)
-    const ox = this.rotated ? -3.4 : 2.2;
-    const oy = this.rotated ? 2.2 : 3.4;
+    // 천장 램프: 그림자는 공 바로 아래 (회전 모드에서도 월드 기준 하방)
+    const ox = this.rotated ? -1.2 : 0.8;
+    const oy = this.rotated ? 0.8 : 2.6;
     for (const b of s.balls) {
       let alpha = 1;
       let scale = 1;
@@ -480,6 +509,7 @@ export class Renderer {
         ctx.stroke();
         ctx.setLineDash([]);
       }
+      if (s.diamondHint) drawDiamondHints(ctx, g.endX, g.endY, s.guideAlpha);
     } else if (g.hit === 'pocket') {
       ctx.strokeStyle = 'rgba(255,255,255,0.35)';
       ctx.lineWidth = 1.5;

@@ -182,3 +182,84 @@ export function resolveShot(
     pocketedOpp,
   };
 }
+
+/**
+ * 연습 모드 판정.
+ * - 그룹/턴 교대 없음 (항상 플레이어 0)
+ * - 파울은 스크래치·무접촉·노쿠션만 (타구 감각용)
+ * - 8번이 일찍 들어가면 리스팟 (패배 없음)
+ * - 목적구 1~15를 모두 넣으면 클리어
+ */
+export function resolvePracticeShot(
+  state: RulesState,
+  report: ShotReport,
+  activeBefore: readonly number[],
+): ShotEval {
+  const pocketedObj = report.pocketed.filter((id) => id !== 0);
+  const scratch = report.pocketed.includes(0);
+  const eightDown = pocketedObj.includes(8);
+  const objNo8 = pocketedObj.filter((id) => id !== 8);
+
+  const reasons: string[] = [];
+  if (scratch) reasons.push('스크래치 (큐볼이 포켓에 빠짐)');
+  if (report.firstContact === null) reasons.push('어떤 공도 맞히지 못함');
+  if (report.firstContact !== null && pocketedObj.length === 0 && !report.cushionAfterContact) {
+    reasons.push('접촉 후 어떤 공도 쿠션에 닿지 않음');
+  }
+  if (state.isBreak) {
+    const cushionObjs = report.cushionBallIds.filter((id) => id !== 0).length;
+    const legalBreak = pocketedObj.some((id) => id !== 8) || cushionObjs >= BREAK_MIN_CUSHION_BALLS;
+    if (!legalBreak) reasons.push('브레이크 실패 (공 4개 이상이 쿠션에 닿아야 함)');
+  }
+
+  const foul = reasons.length > 0;
+  const remainingAfter = activeBefore.filter((id) => !pocketedObj.includes(id));
+  const clearedTable = remainingAfter.length === 0 && eightDown && !scratch && !foul;
+
+  let winner: PlayerIndex | null = null;
+  let endReason: string | null = null;
+  let respot8 = false;
+
+  if (eightDown && !clearedTable) {
+    respot8 = true;
+  }
+  if (clearedTable) {
+    winner = 0;
+    endReason = '모든 목적구를 넣었습니다.';
+  }
+
+  const keepTurn = winner === null && !foul && (objNo8.length > 0 || (eightDown && clearedTable));
+  // 연습: 파울이 아니면 항상 이어서 침 (미스포켓도 연습이므로 턴 유지)
+  const alwaysContinue = winner === null && !foul;
+
+  const next: RulesState =
+    winner !== null
+      ? {
+          currentPlayer: 0,
+          groups: [null, null],
+          ballInHand: false,
+          isBreak: false,
+          winner,
+        }
+      : {
+          currentPlayer: 0,
+          groups: [null, null],
+          ballInHand: foul,
+          isBreak: false,
+          winner: null,
+        };
+
+  return {
+    state: next,
+    foul,
+    reasons,
+    scratch,
+    keepTurn: alwaysContinue || keepTurn,
+    assigned: null,
+    respot8,
+    winner,
+    endReason,
+    pocketedOwn: objNo8,
+    pocketedOpp: [],
+  };
+}

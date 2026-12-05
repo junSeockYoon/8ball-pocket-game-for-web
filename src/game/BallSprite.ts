@@ -60,8 +60,8 @@ export class BallSpriteRenderer {
     this.spec = new Float32Array(n);
     this.cov = new Float32Array(n);
 
-    // 광원: 좌상단 위쪽
-    let lx = -0.42, ly = -0.55, lz = 0.72;
+    // 광원: 천장 램프(거의 위 + 살짝 앞)
+    let lx = -0.12, ly = -0.28, lz = 0.95;
     let l = Math.hypot(lx, ly, lz);
     lx /= l; ly /= l; lz /= l;
     let hx = lx, hy = ly, hz = lz + 1;

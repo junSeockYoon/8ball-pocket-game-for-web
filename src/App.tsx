@@ -13,6 +13,8 @@ import { NetLostModal } from './ui/NetLostModal';
 import { NoticeToast } from './ui/NoticeToast';
 import { PocketedTray } from './ui/PocketedTray';
 import { PowerGauge } from './ui/PowerGauge';
+import { ChallengeBar } from './ui/ChallengeBar';
+import { PracticeBar } from './ui/PracticeBar';
 import { ScoreBoard } from './ui/ScoreBoard';
 import { SpinBadge, SpinSelector } from './ui/SpinSelector';
 import { TouchControls } from './ui/TouchControls';
@@ -79,11 +81,47 @@ export default function App() {
     engine.setTouchControls(touch);
   }, [engine, touch]);
 
-  /** 봇 또는 상대(온라인) 차례라서 내가 조작할 수 없다 */
-  const locked = state.botTurn || state.remoteTurn;
+  /** 봇·상대·리플레이 중에는 조작 잠금 */
+  const locked = state.botTurn || state.remoteTurn || state.replay.playing;
   const gaugeActive = state.phase === 'pulling' || (locked && state.power > 0);
   const winner = state.rules.winner;
   const online = state.config.mode === 'online';
+  const practice = state.config.mode === 'practice';
+  const trick = state.config.mode === 'trick';
+  const barBusy =
+    state.phase === 'rolling' ||
+    state.phase === 'striking' ||
+    state.phase === 'gameover' ||
+    state.replay.playing;
+  const modeBar =
+    state.phase === 'menu' ? null : practice ? (
+      <PracticeBar
+        compact={compact}
+        stacked={side}
+        pocketedCount={state.pocketed.length}
+        shots={state.shots}
+        busy={barBusy}
+        replay={state.replay}
+        onResetRack={() => engine.resetPracticeRack()}
+        onPickUpCue={() => engine.pickUpCue()}
+        onReplayLast={() => engine.playReplay('last')}
+        onReplayAll={() => engine.playReplay('all')}
+        onStopReplay={() => engine.stopReplay(true)}
+      />
+    ) : trick && state.challenge ? (
+      <ChallengeBar
+        challenge={state.challenge}
+        shots={state.shots}
+        compact={compact}
+        stacked={side}
+        busy={barBusy}
+        replay={state.replay}
+        onReset={() => engine.resetPracticeRack()}
+        onPickUpCue={() => engine.pickUpCue()}
+        onReplayLast={() => engine.playReplay('last')}
+        onStopReplay={() => engine.stopReplay(true)}
+      />
+    ) : null;
 
   const spinEditable =
     !locked && (state.phase === 'aiming' || state.phase === 'pulling' || state.phase === 'placing');
@@ -148,6 +186,10 @@ export default function App() {
           onRestart={() => engine.restart()}
           onMenu={leaveToMenu}
           rematch={rematch}
+          practice={practice}
+          trick={trick ? (winner === 0 ? 'success' : 'fail') : undefined}
+          canReplay={state.replay.canPlayAll}
+          onReplay={() => engine.playReplay('all')}
         />
       )}
       {online && state.netStatus === 'lost' && state.phase !== 'menu' && state.phase !== 'gameover' && (
@@ -184,6 +226,7 @@ export default function App() {
         <div className="flex min-h-0 flex-1 items-stretch gap-1 pl-[max(0.25rem,env(safe-area-inset-left))] pr-[max(0.25rem,env(safe-area-inset-right))]">
           {stage}
           <aside className="flex w-[13.5rem] shrink-0 flex-col gap-2 overflow-y-auto pb-[max(0.4rem,env(safe-area-inset-bottom))]">
+            {modeBar}
             <ScoreBoard state={state} compact stacked />
             <div className="flex items-center gap-2 px-1">
               <SpinSelector spin={state.spin} disabled={!spinEditable} size={92} onChange={onSpin} />
@@ -199,6 +242,7 @@ export default function App() {
         </div>
       ) : (
         <>
+          {modeBar}
           <ScoreBoard state={state} compact={compact} />
 
           <main className={`flex min-h-0 flex-1 items-stretch ${touch ? 'px-1' : 'gap-1 px-2 sm:gap-2 sm:px-4'}`}>
@@ -257,7 +301,27 @@ export default function App() {
           ) : (
             <footer className="flex flex-col items-center gap-2 px-4 pb-3 pt-2">
               <PocketedTray pocketed={state.pocketed} />
-              <ControlsHelp phase={state.phase} botTurn={state.botTurn} remoteTurn={state.remoteTurn} />
+              <div className="flex flex-wrap items-center justify-center gap-2">
+                <ControlsHelp phase={state.phase} botTurn={state.botTurn} remoteTurn={state.remoteTurn} />
+                {!practice && !trick && state.replay.playing && (
+                  <button
+                    type="button"
+                    onClick={() => engine.stopReplay(true)}
+                    className="rounded-lg border border-rose-400/40 bg-rose-500/20 px-2.5 py-1 text-[11px] font-bold text-rose-100"
+                  >
+                    리플레이 중지 ({state.replay.index}/{state.replay.total})
+                  </button>
+                )}
+                {!practice && !trick && !state.replay.playing && state.replay.canPlayLast && (
+                  <button
+                    type="button"
+                    onClick={() => engine.playReplay('last')}
+                    className="rounded-lg border border-white/15 bg-white/10 px-2.5 py-1 text-[11px] font-bold text-slate-200"
+                  >
+                    마지막 샷 리플레이
+                  </button>
+                )}
+              </div>
             </footer>
           )}
         </>

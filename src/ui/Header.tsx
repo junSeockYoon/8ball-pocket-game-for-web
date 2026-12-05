@@ -75,7 +75,11 @@ export function Header({
       ? '온라인 대결'
       : config.mode === 'bot'
         ? `VS BOT · ${DIFF_LABEL[config.difficulty]}`
-        : '2인 대전';
+        : config.mode === 'practice'
+          ? '연습 모드'
+          : config.mode === 'trick'
+            ? '트릭샷'
+            : '2인 대전';
 
   return (
     <header

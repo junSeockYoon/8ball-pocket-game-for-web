@@ -237,16 +237,20 @@ export class TableLayer {
     const W = TABLE_W;
     const H = TABLE_H;
     const g = CUSHION_THICK;
+    // 천장 램프 약간 헤드 쪽
+    const lx = W * 0.48;
+    const ly = H * 0.48;
 
     ctx.save();
     ctx.beginPath();
     ctx.rect(-g, -g, W + 2 * g, H + 2 * g);
     ctx.clip();
 
-    const felt = ctx.createRadialGradient(W / 2, H / 2, 20, W / 2, H / 2, W * 0.62);
-    felt.addColorStop(0, '#2f8ad0');
-    felt.addColorStop(0.55, '#1f70b4');
-    felt.addColorStop(1, '#12528f');
+    const felt = ctx.createRadialGradient(lx, ly, 30, lx, ly, W * 0.7);
+    felt.addColorStop(0, '#3a96d8');
+    felt.addColorStop(0.35, '#2478bc');
+    felt.addColorStop(0.7, '#1862a0');
+    felt.addColorStop(1, '#0e4578');
     ctx.fillStyle = felt;
     ctx.fillRect(-g, -g, W + 2 * g, H + 2 * g);
 
@@ -255,17 +259,73 @@ export class TableLayer {
     const pattern = ctx.createPattern(noise, 'repeat');
     if (pattern) {
       pattern.setTransform(new DOMMatrix().scale(1 / pxScale));
-      ctx.globalAlpha = 0.55;
+      ctx.globalAlpha = 0.5;
       ctx.fillStyle = pattern;
       ctx.fillRect(-g, -g, W + 2 * g, H + 2 * g);
       ctx.globalAlpha = 1;
     }
 
-    // 조명 비네트
-    const vig = ctx.createRadialGradient(W / 2, H / 2, W * 0.12, W / 2, H / 2, W * 0.66);
-    vig.addColorStop(0, 'rgba(255,255,255,0.10)');
-    vig.addColorStop(0.6, 'rgba(0,0,0,0.0)');
-    vig.addColorStop(1, 'rgba(0,10,30,0.36)');
+    // 결(nap): 헤드→풋 방향의 미세한 줄무늬
+    const napRng = createRng(404);
+    ctx.save();
+    ctx.globalAlpha = 0.045;
+    ctx.strokeStyle = '#041828';
+    ctx.lineWidth = 0.6;
+    for (let i = 0; i < 90; i++) {
+      const y = napRng() * H;
+      const wob = (napRng() - 0.5) * 8;
+      ctx.beginPath();
+      ctx.moveTo(0, y);
+      ctx.bezierCurveTo(W * 0.35, y + wob, W * 0.7, y - wob, W, y + wob * 0.3);
+      ctx.stroke();
+    }
+    ctx.restore();
+
+    // 사용감: 스팟·포켓 입구 주변이 약간 바래짐
+    const wearRng = createRng(777);
+    for (const [sx, sy, rr] of [
+      [HEAD_SPOT.x, HEAD_SPOT.y, 55],
+      [W / 2, H / 2, 48],
+      [FOOT_SPOT.x, FOOT_SPOT.y, 70],
+    ] as Array<[number, number, number]>) {
+      const wr = ctx.createRadialGradient(sx, sy, 4, sx, sy, rr);
+      wr.addColorStop(0, 'rgba(200, 230, 255, 0.10)');
+      wr.addColorStop(0.55, 'rgba(160, 200, 230, 0.04)');
+      wr.addColorStop(1, 'rgba(0,0,0,0)');
+      ctx.fillStyle = wr;
+      ctx.fillRect(sx - rr, sy - rr, rr * 2, rr * 2);
+    }
+    for (const p of table.pockets) {
+      const rr = p.kind === 'corner' ? 92 : 78;
+      const faded = ctx.createRadialGradient(p.x, p.y, 18, p.x, p.y, rr);
+      faded.addColorStop(0, 'rgba(0,0,0,0)');
+      faded.addColorStop(0.35, 'rgba(90, 140, 180, 0.06)');
+      faded.addColorStop(0.7, 'rgba(0, 8, 20, 0.12)');
+      faded.addColorStop(1, 'rgba(0,0,0,0)');
+      ctx.fillStyle = faded;
+      ctx.fillRect(p.x - rr, p.y - rr, rr * 2, rr * 2);
+      // 입구 쪽 미세 스크래치
+      ctx.save();
+      ctx.globalAlpha = 0.07;
+      ctx.strokeStyle = '#9ec8e8';
+      ctx.lineWidth = 0.7;
+      for (let i = 0; i < 5; i++) {
+        const a = wearRng() * Math.PI * 2;
+        const r0 = 22 + wearRng() * 28;
+        ctx.beginPath();
+        ctx.moveTo(p.x + Math.cos(a) * r0, p.y + Math.sin(a) * r0);
+        ctx.lineTo(p.x + Math.cos(a) * (r0 + 14), p.y + Math.sin(a) * (r0 + 14));
+        ctx.stroke();
+      }
+      ctx.restore();
+    }
+
+    // 천장 램프 비네트 (따뜻한 중심 + 어두운 가장자리) — 은은하게
+    const vig = ctx.createRadialGradient(lx, ly, W * 0.1, lx, ly, W * 0.7);
+    vig.addColorStop(0, 'rgba(255, 240, 210, 0.08)');
+    vig.addColorStop(0.35, 'rgba(255, 230, 180, 0.02)');
+    vig.addColorStop(0.7, 'rgba(0,0,0,0)');
+    vig.addColorStop(1, 'rgba(0, 6, 18, 0.28)');
     ctx.fillStyle = vig;
     ctx.fillRect(-g, -g, W + 2 * g, H + 2 * g);
 

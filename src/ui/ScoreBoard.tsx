@@ -10,11 +10,12 @@ interface Props {
 
 const GROUP_LABEL: Record<Group, string> = { solids: '솔리드 1–7', stripes: '스트라이프 9–15' };
 
-/** 두 플레이어의 이름 · 그룹 · 남은 공 · 차례 표시 */
+/** 두 플레이어의 이름 · 그룹 · 남은 공 · 차례 표시 (연습 모드는 App에서 PracticeBar 사용) */
 export function ScoreBoard({ state, compact, stacked = false }: Props) {
   const { rules, playerNames, pocketed, phase } = state;
   const botTurn = state.botTurn || state.remoteTurn;
   const live = phase !== 'menu';
+  if (state.config.mode === 'practice' || state.config.mode === 'trick') return null;
 
   return (
     <div

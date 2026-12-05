@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { initialRules, resolveShot, RulesState } from './Rules';
+import { initialRules, resolvePracticeShot, resolveShot, RulesState } from './Rules';
 import { emptyReport } from './ShotRecorder';
 import type { ShotReport } from './types';
 
@@ -135,5 +135,45 @@ describe('resolveShot', () => {
     const left = [8, 9];
     const ev = resolveShot(assigned(), report({ firstContact: 9 }), left);
     expect(ev.foul).toBe(true);
+  });
+});
+
+describe('resolvePracticeShot', () => {
+  it('미스해도 턴을 유지하고 그룹을 배정하지 않는다', () => {
+    const ev = resolvePracticeShot(
+      open(),
+      report({ firstContact: 1, cushionBallIds: [0, 1] }),
+      ALL,
+    );
+    expect(ev.foul).toBe(false);
+    expect(ev.state.currentPlayer).toBe(0);
+    expect(ev.assigned).toBeNull();
+    expect(ev.state.groups).toEqual([null, null]);
+  });
+
+  it('일찍 8번이 들어가면 패배 없이 리스팟', () => {
+    const ev = resolvePracticeShot(open(), report({ firstContact: 1, pocketed: [8] }), ALL);
+    expect(ev.winner).toBeNull();
+    expect(ev.respot8).toBe(true);
+    expect(ev.state.currentPlayer).toBe(0);
+  });
+
+  it('목적구를 모두 넣고 8번까지 넣으면 클리어', () => {
+    const left = [8];
+    const ev = resolvePracticeShot(open(), report({ firstContact: 8, pocketed: [8] }), left);
+    expect(ev.winner).toBe(0);
+    expect(ev.respot8).toBe(false);
+    expect(ev.endReason).toMatch(/목적구/);
+  });
+
+  it('스크래치는 파울 + 볼 인 핸드', () => {
+    const ev = resolvePracticeShot(
+      open(),
+      report({ firstContact: 1, pocketed: [0], cushionBallIds: [0, 1] }),
+      ALL,
+    );
+    expect(ev.foul).toBe(true);
+    expect(ev.state.ballInHand).toBe(true);
+    expect(ev.state.currentPlayer).toBe(0);
   });
 });

@@ -10,13 +10,37 @@ export type GamePhase =
   | 'placing'
   | 'gameover';
 
-export type GameMode = 'bot' | 'local' | 'online';
+export type GameMode = 'bot' | 'local' | 'online' | 'practice' | 'trick';
 
 export interface GameConfig {
   mode: GameMode;
   difficulty: Difficulty;
   /** 온라인 대결에서 내 플레이어 번호 (호스트 0, 참가자 1) */
   me?: PlayerIndex;
+  /** 트릭샷 챌린지 id (daily-… 포함) */
+  challengeId?: string;
+}
+
+/** UI용 트릭샷 진행 정보 */
+export interface ChallengeStatus {
+  id: string;
+  title: string;
+  desc: string;
+  maxShots: number;
+  targets: number[];
+  /** 아직 안 넣은 타깃 */
+  remaining: number[];
+}
+
+export interface ReplayStatus {
+  /** 전체 리플레이 가능 여부 */
+  canPlayAll: boolean;
+  /** 마지막 샷만 다시보기 가능 */
+  canPlayLast: boolean;
+  /** 지금 재생 중 */
+  playing: boolean;
+  index: number;
+  total: number;
 }
 
 export interface Notice {
@@ -57,6 +81,10 @@ export interface GameSnapshot {
   spin: { side: number; top: number };
   /** 이어할 수 있는 저장본이 있으면 그 샷 수 (없으면 null) */
   resumeShots: number | null;
+  /** 트릭샷 챌린지 (해당 모드일 때만) */
+  challenge: ChallengeStatus | null;
+  /** 리플레이 상태 */
+  replay: ReplayStatus;
 }
 
 /** 한 번의 샷에서 발생한 사건 기록 — 룰 판정의 입력 */

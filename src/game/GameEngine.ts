@@ -13,13 +13,29 @@ import {
 } from './constants';
 import { BotClient } from './bot/BotClient';
 import type { BotInput, BotPlan, Difficulty } from './bot/types';
+import { Effects } from './Effects';
 import { computeGuide, GuideResult } from './Guide';
 import { InputController } from './InputController';
 import { clamp, easeInQuad, easeOutCubic, lerp, TAU, Vec2 } from './math';
 import { PhysicsEngine } from './PhysicsEngine';
 import { createBalls } from './Rack';
 import { CueState, Renderer, SkinId } from './Renderer';
-import { initialRules, PlayerIndex, resolveShot, RulesState, ShotEval } from './Rules';
+import {
+  challengeLayout,
+  challengeTargetsDone,
+  dailyChallenge,
+  getChallenge,
+  type TrickChallenge,
+} from './challenges';
+import {
+  initialRules,
+  PlayerIndex,
+  resolvePracticeShot,
+  resolveShot,
+  RulesState,
+  ShotEval,
+} from './Rules';
+import { ReplayLog, type ReplayShot } from './ReplayLog';
 import { applyShotSpin, clampSpin, NO_SPIN, powerToSpeed, type Spin } from './shot';
 import { ShotRecorder } from './ShotRecorder';
 import { Table } from './Table';
@@ -133,6 +149,38 @@ export class GameEngine {
   /** 손가락으로 드래그하는 동안 카메라가 공을 쫓지 않게 고정 */
   private frozenFocus: Vec2 | null = null;
 
+  /** 당구장 연출 (분필·스키드·랙·쿠션) */
+  private readonly fx = new Effects();
+  /**
+   * 카메라 연출 배율 목표.
+   * 1 = 전체, >1 조준 줌, <1 브레이크 광각.
+   */
+  private camZoomTarget = 1;
+  private camZoomCurrent = 1;
+  private camFocusSmooth: Vec2 | null = null;
+  /** 8번 포켓 시 짧은 슬로모 남은 시간 (온라인에서는 시각만) */
+  private slowMoLeft = 0;
+  /** 이번 샷이 브레이크인지 */
+  private breakShot = false;
+
+  /** 트릭샷 챌린지 (trick 모드) */
+  private challenge: TrickChallenge | null = null;
+  /** 샷 입력 기록 (리플레이) */
+  private readonly replayLog = new ReplayLog();
+  private replayPlaying = false;
+  private replayQueue: ReplayShot[] = [];
+  private replayIndex = 0;
+  private replayPause = 0;
+  /** 리플레이 시작 전 상태 복원용 */
+  private replayBookmark: {
+    balls: BallPos[];
+    pocketed: number[];
+    rules: RulesState;
+    phase: GamePhase;
+    shots: number;
+    endReason: string | null;
+  } | null = null;
+
   // 봇
   private botRun: BotRun | null = null;
   private botSeq = 0;
@@ -177,11 +225,18 @@ export class GameEngine {
       onCushion: (ball, speed, kind) => {
         rec.onCushion?.(ball, speed, kind);
         if (speed >= PHYSICS.MIN_EVENT_SPEED) this.audio.playCushion(speed);
+        this.fx.cushionHit(ball.x, ball.y, speed);
       },
       onPocket: (ball, pocket, speed) => {
         rec.onPocket?.(ball, pocket, speed);
         this.audio.playPocket(speed);
         if (!ball.isCue) this.pocketed = [...this.pocketed, ball.id];
+        // 8번 포켓: 짧은 슬로모 + 카메라 펀치 (온라인은 카메라만)
+        if (ball.isEight) {
+          this.slowMoLeft = this.online ? 0 : 0.32;
+          this.camZoomTarget = Math.max(this.camZoomTarget, 1.16);
+          this.camFocusSmooth = { x: pocket.x, y: pocket.y };
+        }
         this.commit();
       },
     });
@@ -232,12 +287,31 @@ export class GameEngine {
 
   /** 새 게임 시작 (메뉴에서 모드/난이도를 고른 뒤 호출) */
   startGame(config: GameConfig): void {
-    this.config = config.mode === 'online' ? { ...config, mode: 'bot' } : config;
+    this.config = config.mode === 'online' ? { ...config, mode: 'bot' } : { ...config };
     this.netStatus = 'off';
+    this.stopReplay(false);
+
+    if (this.config.mode === 'trick') {
+      const id = this.config.challengeId;
+      this.challenge =
+        !id || id === 'daily' || id.startsWith('daily-')
+          ? dailyChallenge()
+          : (getChallenge(id) ?? dailyChallenge());
+      this.config = { ...this.config, challengeId: this.challenge.id };
+      const { balls, pocketed } = challengeLayout(this.challenge);
+      this.beginGame(balls, pocketed, { trick: true });
+      return;
+    }
+
+    this.challenge = null;
     this.beginGame(null);
   }
 
-  private beginGame(layout: BallPos[] | null): void {
+  private beginGame(
+    layout: BallPos[] | null,
+    initialPocketed: number[] = [],
+    opts: { trick?: boolean } = {},
+  ): void {
     this.audio.unlock();
     this.botRun = null;
     this.botSeq++;
@@ -250,21 +324,38 @@ export class GameEngine {
     this.rematchMine = false;
     this.rematchTheirs = false;
     this.lastAimKey = '';
-    this.rules = initialRules();
+    this.rules = opts.trick ? { ...initialRules(), isBreak: false } : initialRules();
     this.phase = 'aiming';
     this.power = 0;
     this.spin = NO_SPIN;
-    this.pocketed = [];
+    this.pocketed = [...initialPocketed];
     this.shots = 0;
     this.lastShot = null;
     this.endReason = null;
     this.recorder.reset();
+    this.replayLog.clear();
     this.accumulator = 0;
     this.cueAlpha = 0;
     this.guideAlpha = 0;
+    this.fx.startRackIntro();
+    if (opts.trick) this.fx.skipRack();
+    this.breakShot = !opts.trick;
+    this.camZoomTarget = 1;
+    this.camZoomCurrent = 1;
+    this.camFocusSmooth = null;
+    this.slowMoLeft = 0;
     this.updateAimFromMouse();
     this.saveGame();
-    this.showNotice(`브레이크 샷!\n${this.nameOf(0)} 차례`, 'info');
+    if (opts.trick && this.challenge) {
+      this.showNotice(
+        `${this.challenge.title}\n${this.challenge.desc} · ${this.challenge.maxShots}샷`,
+        'info',
+      );
+    } else if (this.config.mode === 'practice') {
+      this.showNotice('연습 모드\n자유롭게 샷을 연습하세요', 'info');
+    } else {
+      this.showNotice(`브레이크 샷!\n${this.nameOf(0)} 차례`, 'info');
+    }
     this.commit();
     this.maybeStartBot();
   }
@@ -347,7 +438,40 @@ export class GameEngine {
 
   /** 봇 또는 상대 차례라서 입력을 받지 않는가 */
   private isLocked(): boolean {
-    return this.isBotTurn() || this.isRemoteTurn();
+    return this.isBotTurn() || this.isRemoteTurn() || this.replayPlaying;
+  }
+
+  private applyReplayShot(shot: ReplayShot): void {
+    this.restoreBalls(shot.balls);
+    this.pocketed = [...shot.pocketed];
+    const cue = this.cueBall;
+    cue.x = shot.balls.find((b) => b.id === 0)?.x ?? cue.x;
+    cue.y = shot.balls.find((b) => b.id === 0)?.y ?? cue.y;
+    cue.halt();
+    if (!cue.active) {
+      cue.state = 'active';
+      cue.pocketIndex = -1;
+    }
+    this.aimAngle = shot.angle;
+    this.spin = { ...shot.spin };
+    this.power = shot.power;
+    this.strikeFromGap = IDLE_GAP + shot.power * SHOT.MAX_PULL;
+    this.strikeT = 0;
+    this.phase = 'striking';
+    this.commit();
+  }
+
+  private advanceReplay(): void {
+    this.replayIndex++;
+    if (this.replayIndex >= this.replayQueue.length) {
+      this.showNotice('리플레이 종료', 'info');
+      this.stopReplay(true);
+      return;
+    }
+    this.replayPause = 0.55;
+    this.phase = 'aiming';
+    this.power = 0;
+    this.commit();
   }
 
   /** 지금 굴러가는 샷을 상대가 쳤는가 */
@@ -643,12 +767,14 @@ export class GameEngine {
   }
 
   openMenu(): void {
+    this.stopReplay(false);
     this.botRun = null;
     this.botSeq++;
     this.pendingSync = null;
     this.netStatus = 'off';
     this.rematchMine = false;
     this.rematchTheirs = false;
+    this.challenge = null;
     this.phase = 'menu';
     this.power = 0;
     this.notice = null;
@@ -734,11 +860,100 @@ export class GameEngine {
   }
 
   private nameOf(p: PlayerIndex): string {
+    if (this.config.mode === 'practice') return '연습';
+    if (this.config.mode === 'trick') return p === 0 ? '도전' : '실패';
     if (this.config.mode === 'online') return p === this.meIndex ? '나' : '상대';
     if (this.config.mode === 'bot') {
       return p === 0 ? '나' : `BOT (${DIFFICULTY_LABEL[this.config.difficulty]})`;
     }
     return `Player ${p + 1}`;
+  }
+
+  /** 연습: 랙을 다시 깔고 처음부터 */
+  resetPracticeRack(): void {
+    if (this.config.mode !== 'practice' && this.config.mode !== 'trick') return;
+    if (this.phase === 'rolling' || this.phase === 'striking' || this.replayPlaying) return;
+    this.startGame(this.config);
+  }
+
+  /** 전체 리플레이 또는 마지막 샷 다시보기 */
+  playReplay(mode: 'all' | 'last' = 'all'): void {
+    if (this.replayPlaying || this.online) return;
+    if (this.phase === 'rolling' || this.phase === 'striking') return;
+    const shots = mode === 'last' ? this.replayLog.sliceLast(1) : this.replayLog.cloneAll();
+    if (shots.length === 0) return;
+
+    this.replayBookmark = {
+      balls: this.exportBalls(),
+      pocketed: [...this.pocketed],
+      rules: { ...this.rules, groups: [...this.rules.groups] as RulesState['groups'] },
+      phase: this.phase,
+      shots: this.shots,
+      endReason: this.endReason,
+    };
+    this.replayQueue = shots;
+    this.replayIndex = 0;
+    this.replayPlaying = true;
+    this.replayPause = 0;
+    this.showNotice(
+      mode === 'last' ? '마지막 샷 리플레이' : `리플레이 · ${shots.length}샷`,
+      'info',
+    );
+    this.commit();
+    this.applyReplayShot(shots[0]!);
+  }
+
+  stopReplay(restore = true): void {
+    if (!this.replayPlaying && !this.replayBookmark) {
+      this.replayPlaying = false;
+      this.replayQueue = [];
+      return;
+    }
+    this.replayPlaying = false;
+    this.replayQueue = [];
+    this.replayIndex = 0;
+    this.replayPause = 0;
+    if (restore && this.replayBookmark) {
+      const b = this.replayBookmark;
+      this.restoreBalls(b.balls);
+      this.pocketed = [...b.pocketed];
+      this.rules = b.rules;
+      this.phase = b.phase;
+      this.shots = b.shots;
+      this.endReason = b.endReason;
+      this.power = 0;
+      this.spin = NO_SPIN;
+    }
+    this.replayBookmark = null;
+    this.commit();
+  }
+
+  /** 연습/트릭: 언제든 큐볼을 집어 다시 배치 */
+  pickUpCue(): void {
+    if (
+      (this.config.mode !== 'practice' && this.config.mode !== 'trick') ||
+      this.isLocked()
+    ) {
+      return;
+    }
+    if (this.phase !== 'aiming' && this.phase !== 'pulling' && this.phase !== 'placing') return;
+    if (this.phase === 'pulling') this.cancelShot();
+    const cue = this.cueBall;
+    if (!cue.active) {
+      const spot = this.findFreeSpot(HEAD_SPOT.x, HEAD_SPOT.y, cue);
+      cue.x = spot.x;
+      cue.y = spot.y;
+      cue.halt();
+      cue.state = 'active';
+      cue.pocketIndex = -1;
+      cue.resetOrientation();
+    }
+    this.rules = { ...this.rules, ballInHand: true };
+    this.placeValid = this.spotFree(cue.x, cue.y);
+    this.phase = 'placing';
+    this.power = 0;
+    this.showNotice('큐볼을 원하는 곳에 놓으세요', 'info');
+    this.commit();
   }
 
   private showNotice(text: string, tone: Notice['tone']): void {
@@ -788,6 +1003,23 @@ export class GameEngine {
       zoomed: this.zoomed,
       spin: this.spin,
       resumeShots: this.savedShots,
+      challenge: this.challenge
+        ? {
+            id: this.challenge.id,
+            title: this.challenge.title,
+            desc: this.challenge.desc,
+            maxShots: this.challenge.maxShots,
+            targets: this.challenge.targets,
+            remaining: this.challenge.targets.filter((id) => !this.pocketed.includes(id)),
+          }
+        : null,
+      replay: {
+        canPlayAll: !this.online && this.replayLog.length > 0 && !this.replayPlaying,
+        canPlayLast: !this.online && this.replayLog.length > 0 && !this.replayPlaying,
+        playing: this.replayPlaying,
+        index: this.replayPlaying ? this.replayIndex + 1 : 0,
+        total: this.replayPlaying ? this.replayQueue.length : this.replayLog.length,
+      },
     };
   }
 
@@ -796,7 +1028,8 @@ export class GameEngine {
     if (
       this.configRef.mode !== this.config.mode ||
       this.configRef.difficulty !== this.config.difficulty ||
-      this.configRef.me !== this.config.me
+      this.configRef.me !== this.config.me ||
+      this.configRef.challengeId !== this.config.challengeId
     ) {
       this.configRef = { ...this.config };
     }
@@ -966,17 +1199,34 @@ export class GameEngine {
   };
 
   private update(dt: number): void {
-    this.clock += dt;
+    // 8번 슬로모: 물리·연출 시계를 함께 늦춰 로컬에서만 느낌을 살린다
+    let simDt = dt;
+    if (this.slowMoLeft > 0 && !this.online) {
+      this.slowMoLeft = Math.max(0, this.slowMoLeft - dt);
+      simDt = dt * 0.55;
+    }
 
-    this.updateBot(dt);
+    this.clock += simDt;
+    this.updateBot(simDt);
+    this.fx.update(simDt, this.balls);
+    this.updateCamera(simDt);
+
+    if (this.replayPlaying && this.replayPause > 0 && this.phase === 'aiming') {
+      this.replayPause -= simDt;
+      if (this.replayPause <= 0) {
+        const next = this.replayQueue[this.replayIndex];
+        if (next) this.applyReplayShot(next);
+        else this.stopReplay(true);
+      }
+    }
 
     if (this.phase === 'striking') {
-      this.strikeT += dt;
+      this.strikeT += simDt;
       if (this.strikeT >= SHOT.STRIKE_DURATION) this.fire();
     }
 
     // 고정 타임스텝 물리 (렌더 프레임과 분리)
-    this.accumulator += dt;
+    this.accumulator += simDt;
     let steps = 0;
     while (this.accumulator >= FIXED_DT && steps < MAX_STEPS_PER_FRAME) {
       this.physics.step(FIXED_DT);
@@ -994,22 +1244,84 @@ export class GameEngine {
     const showCue =
       (this.phase === 'aiming' || this.phase === 'pulling' || this.phase === 'striking') &&
       this.cueBall.active;
-    this.cueAlpha = lerp(this.cueAlpha, showCue ? 1 : 0, 1 - Math.exp(-dt * (showCue ? 9 : 16)));
+    this.cueAlpha = lerp(this.cueAlpha, showCue ? 1 : 0, 1 - Math.exp(-simDt * (showCue ? 9 : 16)));
     const showGuide = (this.phase === 'aiming' || this.phase === 'pulling') && !this.isRemoteTurn();
-    this.guideAlpha = lerp(this.guideAlpha, showGuide ? 1 : 0, 1 - Math.exp(-dt * 18));
+    this.guideAlpha = lerp(this.guideAlpha, showGuide ? 1 : 0, 1 - Math.exp(-simDt * 18));
+
+    const idleAim =
+      this.phase === 'aiming' && !this.isLocked() && this.fx.rackProgress >= 1 && this.power < 0.01;
+    if (idleAim && this.cueBall.active) {
+      this.fx.maybeStartChalk(this.cueBall.x, this.cueBall.y, this.aimAngle, true);
+    }
+  }
+
+  /** 조준 줌 / 브레이크 광각 / 슬로모 펀치를 부드럽게 보간 */
+  private updateCamera(dt: number): void {
+    const cue = this.cueBall;
+    const aiming =
+      (this.phase === 'aiming' || this.phase === 'pulling') && cue.active && !this.isRemoteTurn();
+    const rolling = this.phase === 'rolling' || this.phase === 'striking';
+
+    if (this.touchMode && this.zoomed) {
+      this.camZoomTarget = 2.2;
+    } else if (this.breakShot && rolling) {
+      this.camZoomTarget = 0.97;
+    } else if (this.slowMoLeft > 0) {
+      this.camZoomTarget = Math.max(this.camZoomTarget, 1.12);
+    } else if (aiming) {
+      // 스누커 중계처럼 아주 살짝 줌인 (티 나지 않게)
+      this.camZoomTarget = this.touchMode ? 1.03 : 1.07;
+    } else if (!rolling) {
+      this.camZoomTarget = 1;
+    } else if (!this.breakShot && this.slowMoLeft <= 0) {
+      this.camZoomTarget = lerp(this.camZoomTarget, 1, 1 - Math.exp(-dt * 2.4));
+    }
+
+    this.camZoomCurrent = lerp(this.camZoomCurrent, this.camZoomTarget, 1 - Math.exp(-dt * 4.2));
+
+    if (this.slowMoLeft > 0 && this.camFocusSmooth) {
+      // 포켓 쪽 유지
+    } else if (aiming || (this.touchMode && this.zoomed)) {
+      const target = this.frozenFocus ?? { x: cue.x, y: cue.y };
+      if (!this.camFocusSmooth) this.camFocusSmooth = { ...target };
+      else {
+        this.camFocusSmooth.x = lerp(this.camFocusSmooth.x, target.x, 1 - Math.exp(-dt * 8));
+        this.camFocusSmooth.y = lerp(this.camFocusSmooth.y, target.y, 1 - Math.exp(-dt * 8));
+      }
+    } else if (this.breakShot && rolling) {
+      this.camFocusSmooth = { x: TABLE_W * 0.55, y: TABLE_H / 2 };
+    } else if (!rolling || Math.abs(this.camZoomCurrent - 1) < 0.02) {
+      if (!rolling) this.camFocusSmooth = null;
+    }
   }
 
   private fire(): void {
     const cue = this.cueBall;
     const speed = powerToSpeed(this.power);
-    applyShotSpin(cue, this.aimAngle, speed, this.spin);
+    const strikeSpin = this.spin;
+    const strikePower = this.power;
+
+    if (!this.replayPlaying) {
+      this.replayLog.push({
+        balls: this.exportBalls(),
+        pocketed: [...this.pocketed],
+        angle: this.aimAngle,
+        power: strikePower,
+        spin: { ...strikeSpin },
+      });
+    }
+
+    applyShotSpin(cue, this.aimAngle, speed, strikeSpin);
     // 온라인에서 양쪽 재생이 같도록, 타격 시점부터 스텝을 센다 (프레임 타이밍 잔여분 제거)
     this.accumulator = 0;
 
+    this.fx.cueStrike(cue.x, cue.y, this.aimAngle, strikePower, strikeSpin);
+    this.breakShot = this.shots === 0 && this.config.mode !== 'trick' && !this.replayPlaying;
+
     this.activeBefore = this.balls.filter((b) => b.id !== 0 && b.active).map((b) => b.id);
     this.recorder.reset();
-    this.audio.playCueStrike(this.power);
-    this.shots++;
+    this.audio.playCueStrike(strikePower);
+    if (!this.replayPlaying) this.shots++;
     this.phase = 'rolling';
     this.power = 0;
     this.spin = NO_SPIN;
@@ -1019,6 +1331,11 @@ export class GameEngine {
 
   // ----------------------------------------------------------------- rules
   private finishShot(): void {
+    this.breakShot = false;
+    this.slowMoLeft = 0;
+    this.camZoomTarget = 1;
+    this.audio.playSettle();
+
     const report: ShotReport = {
       ...this.recorder.report,
       pocketed: [...this.recorder.report.pocketed],
@@ -1026,8 +1343,18 @@ export class GameEngine {
     };
     this.lastShot = report;
 
+    if (this.replayPlaying) {
+      this.advanceReplay();
+      return;
+    }
+
     const prevRules = this.rules;
-    const ev = resolveShot(prevRules, report, this.activeBefore);
+    const practice = this.config.mode === 'practice';
+    const trick = this.config.mode === 'trick';
+    const ev =
+      practice || trick
+        ? resolvePracticeShot(prevRules, report, this.activeBefore)
+        : resolveShot(prevRules, report, this.activeBefore);
     const shooter = prevRules.currentPlayer;
 
     if (ev.respot8) this.respotEight();
@@ -1035,18 +1362,44 @@ export class GameEngine {
     this.rules = ev.state;
     this.endReason = ev.endReason;
 
+    // 트릭샷: 타깃 달성 / 샷 초과
+    if (trick && this.challenge) {
+      const done = challengeTargetsDone(this.challenge, this.pocketed);
+      if (done) {
+        this.rules = { ...this.rules, winner: 0, ballInHand: false };
+        this.endReason = `${this.challenge.title} 성공!`;
+        this.phase = 'gameover';
+        this.clearSave();
+        this.showNotice('트릭샷 성공!', 'win');
+        this.commit();
+        return;
+      }
+      if (this.shots >= this.challenge.maxShots) {
+        this.rules = { ...this.rules, winner: 1, ballInHand: false };
+        this.endReason = `샷 ${this.challenge.maxShots}회를 모두 썼습니다.`;
+        this.phase = 'gameover';
+        this.clearSave();
+        this.showNotice('도전 실패', 'foul');
+        this.commit();
+        return;
+      }
+    }
+
     const cue = this.cueBall;
-    if (ev.winner !== null) {
+    if (ev.winner !== null && !trick) {
       this.phase = 'gameover';
       if (!this.online) this.clearSave();
-      this.showNotice(`${this.nameOf(ev.winner)} 승리!`, 'win');
+      this.showNotice(
+        practice ? '테이블 클리어!' : `${this.nameOf(ev.winner)} 승리!`,
+        'win',
+      );
       this.sendSync(shooter, ev);
       this.commit();
       return;
     }
 
     if (ev.foul) {
-      // 다음 플레이어가 큐볼을 원하는 곳에 놓는다 (볼 인 핸드)
+      // 다음 플레이어가 큐볼을 원하는 곳에 놓는다 (볼 인 핸드) — 연습/트릭은 본인 배치
       if (!cue.active) {
         const spot = this.findFreeSpot(HEAD_SPOT.x, HEAD_SPOT.y, cue);
         cue.x = spot.x;
@@ -1063,8 +1416,10 @@ export class GameEngine {
     }
 
     this.showNotice(
-      this.describeShot(shooter, ev, ev.state.currentPlayer),
-      ev.foul ? 'foul' : ev.keepTurn ? 'good' : 'info',
+      practice || trick
+        ? this.describePracticeShot(ev)
+        : this.describeShot(shooter, ev, ev.state.currentPlayer),
+      ev.foul ? 'foul' : ev.keepTurn || practice || trick ? 'good' : 'info',
     );
     this.updateAimFromMouse();
     this.saveGame();
@@ -1114,6 +1469,15 @@ export class GameEngine {
       lines.push(ev.keepTurn ? `${this.nameOf(next)} 한 번 더!` : `${this.nameOf(next)} 차례`);
     }
     return lines.join('\n');
+  }
+
+  private describePracticeShot(
+    ev: Pick<ShotEval, 'foul' | 'reasons' | 'respot8' | 'pocketedOwn'>,
+  ): string {
+    if (ev.foul) return `FOUL · ${ev.reasons[0]}\n큐볼을 다시 놓으세요`;
+    if (ev.respot8) return '8번 공을 되돌렸습니다\n이어서 연습하세요';
+    if (ev.pocketedOwn.length > 0) return '좋은 샷!\n이어서 치세요';
+    return '이어서 연습하세요';
   }
 
   /** 브레이크에서 들어간 8번 공을 풋 스팟에 되돌린다 */
@@ -1270,8 +1634,10 @@ export class GameEngine {
       case 'pulling':
         return IDLE_GAP + this.power * SHOT.MAX_PULL;
       case 'striking': {
-        const t = clamp(this.strikeT / SHOT.STRIKE_DURATION, 0, 1);
-        return lerp(this.strikeFromGap, CONTACT_GAP, easeInQuad(t));
+        // 백스윙 끝에서 잠깐 멈춘 뒤 가속 포워드
+        if (this.strikeT < SHOT.STRIKE_HOLD) return this.strikeFromGap;
+        const u = clamp((this.strikeT - SHOT.STRIKE_HOLD) / SHOT.STRIKE_SWING, 0, 1);
+        return lerp(this.strikeFromGap, CONTACT_GAP, easeInQuad(u));
       }
       case 'aiming':
         return IDLE_GAP + bob;
@@ -1299,17 +1665,25 @@ export class GameEngine {
         previewSpeed,
       );
     }
-    const zoom = this.touchMode && this.zoomed;
-    const focus = this.frozenFocus ?? {
+
+    const z = this.camZoomCurrent;
+    const useFocus = z > 1.015 || z < 0.985;
+    const focus = this.camFocusSmooth ?? {
       x: cue.active ? cue.x : TABLE_W / 2,
       y: cue.active ? cue.y : TABLE_H / 2,
     };
-    r.setCamera(zoom ? 2.2 : 1, zoom ? focus : null);
+    r.setCamera(useFocus ? z : 1, useFocus ? focus : null);
 
     const cueState: CueState | null =
       cue.active && this.cueAlpha > 0.01
         ? { x: cue.x, y: cue.y, angle: this.aimAngle, gap: this.currentGap(), alpha: this.cueAlpha }
         : null;
+
+    const showBridge =
+      this.skin === 'classic' &&
+      (this.phase === 'aiming' || this.phase === 'pulling') &&
+      !this.touchMode &&
+      !this.isLocked();
 
     r.render({
       balls: this.balls,
@@ -1322,6 +1696,9 @@ export class GameEngine {
         this.phase === 'placing' || this.botRun?.stage === 'placing'
           ? { x: cue.x, y: cue.y, valid: this.placeValid || this.isBotTurn() }
           : null,
+      effects: this.skin === 'classic' ? this.fx : null,
+      showBridge,
+      diamondHint: this.skin === 'classic',
     });
   }
 }

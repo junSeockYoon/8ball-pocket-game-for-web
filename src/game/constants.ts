@@ -114,7 +114,12 @@ export const SHOT = {
   MAX_PULL: 170,
   /** 이 파워 미만이면 샷 취소로 간주 */
   MIN_POWER: 0.03,
-  STRIKE_DURATION: 0.09,
+  /** 백스윙 끝에서 잠깐 멈추는 시간 */
+  STRIKE_HOLD: 0.045,
+  /** 포워드 스트로크 시간 */
+  STRIKE_SWING: 0.09,
+  /** hold + swing */
+  STRIKE_DURATION: 0.135,
 } as const;
 
 /** 번호별 공 색상 (1~7 솔리드, 8 블랙, 9~15 스트라이프 = 1~7과 동색) */
